@@ -236,14 +236,18 @@ final class LiveClashNetworkModeBackend: ClashNetworkModeBackend {
         guard try manifest().entry(for: mode) == entry else { throw ClashModeFailure("双配置登记在切换期间变化") }
         let current = try runtime()
         guard current.tunEnabled, current.hijacksUDPAndTCP, current.rulesSHA256 == entry.expectedRulesSHA256, current.leaf(for: entry.targetGroup) == leaf else { throw ClashModeFailure("DNS 劫持配置未核验") }
-        let route = BoundedCommand.run("/sbin/route", ["-n", "get", "114.114.114.114"], timeout: 2)
+        // This is a TUN interception destination, not the DNS upstream. Keep it
+        // separate from Verge's system-DNS placeholder: UDP negative answers to
+        // that placeholder can be lost on the observed coexistence path.
+        let probeAddress = "223.5.5.5"
+        let route = BoundedCommand.run("/sbin/route", ["-n", "get", probeAddress], timeout: 2)
         guard route.exitCode == 0, route.stdout.split(separator: "\n").contains(where: { $0.contains("interface: utun") }) else { throw ClashModeFailure("DNS 目标路由未进入 TUN，DNS 路径未核验") }
         let suffix = mode == .companyCoexistence ? ".claude.ai" : ".cloudflare.com"
         // Observe existing connections; a read-only probe never closes them.
         let names = (0..<2).map { _ in "netbar-" + UUID().uuidString.lowercased() + suffix }
         let logs = try access.captureDebugLogs {
             for (index, transport) in ["+notcp", "+tcp"].enumerated() {
-                let result = BoundedCommand.run("/usr/bin/dig", ["@114.114.114.114", names[index], "TXT", transport, "+time=2", "+tries=1", "+comments", "+noquestion", "+noanswer", "+noauthority", "+noadditional"], timeout: 3)
+                let result = BoundedCommand.run("/usr/bin/dig", ["@" + probeAddress, names[index], "TXT", transport, "+time=2", "+tries=1", "+comments", "+noquestion", "+noanswer", "+noauthority", "+noadditional"], timeout: 3)
                 guard result.exitCode == 0, result.stdout.contains("status: NOERROR") || result.stdout.contains("status: NXDOMAIN") else { throw ClashModeFailure("\(transport == "+tcp" ? "TCP" : "UDP") DNS 劫持查询未通过") }
             }
         }

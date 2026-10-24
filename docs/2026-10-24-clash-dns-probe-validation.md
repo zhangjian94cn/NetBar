@@ -1,0 +1,9 @@
+# Clash DNS interception probe compatibility
+
+The read-only [DNS probe](../Sources/NetBar/Monitors/LiveClashNetworkModeBackend.swift) previously sent random UDP/TCP TXT queries to Verge’s `114.114.114.114` system-DNS placeholder. In the observed company-VPN coexistence environment, UDP negative responses to that destination timed out, while positive A/TXT replies, TCP queries, system resolution and HTTPS worked. The same random UDP TXT queries to `223.5.5.5` and `1.1.1.1` returned NXDOMAIN with Cloudflare DoH evidence. Rebuilding TUN and restarting the native kernel did not resolve the destination-specific failure. The responsible network component remains undetermined.
+
+The probe now uses `223.5.5.5` as its interception destination and checks the route to that same address. This does not change system DNS, profile DNS policies or the DoH upstream. Success still requires fresh evidence for both random queries from Cloudflare DoH, live connections containing the managed group and selected leaf, no DIRECT in those chains, plus system resolution and HTTPS. Responses from the interception destination alone cannot satisfy the evidence check.
+
+[Regression tests](../Tests/NetBarTests/ClashNetworkModeTests.swift) reject missing fresh evidence, treating the interception destination as the upstream, wrong leaves and DIRECT chains. Native acceptance must use the installed candidate, company-coexistence mode and the existing working VPN. The first failed probe and bounded comparisons are retained privately; the `114` UDP negative-response limitation is separate from the sampled probe result. Unified egress still requires the existing disconnected-VPN and IPv6 acceptance conditions.
+
+This is a local probe correction under the existing read-only network story. No new background probe, mode writer, DNS takeover, permission or profile interface is introduced.

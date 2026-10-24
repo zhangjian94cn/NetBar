@@ -96,6 +96,14 @@ final class ClashNetworkModeTests: XCTestCase {
         XCTAssertTrue(ClashDNSPathEvidence.confirmsChains([row], upstreams: ["1.1.1.1"], group: "🌐 统一出口", leaf: "Node A"))
         XCTAssertFalse(ClashDNSPathEvidence.confirmsChains([row], upstreams: ["1.1.1.1"], group: "🌐 统一出口", leaf: "Node B"))
     }
+    func testHijackDestinationCannotReplaceManagedDoHOrAllowDirect() {
+        let logs = #"{"payload":"[DNS] a.claude.ai --> TXT from udp://223.5.5.5:53"}"#
+        XCTAssertNil(ClashDNSPathEvidence.freshUpstreams(logs: logs, names: ["a.claude.ai"]))
+        let hijackDestination: [String: Any] = ["metadata": ["destinationIP": "223.5.5.5", "destinationPort": "53", "specialProxy": "🧲 Claude"], "chains": ["🧲 Claude", "Node A"]]
+        XCTAssertFalse(ClashDNSPathEvidence.confirmsChains([hijackDestination], upstreams: ["1.1.1.1"], group: "🧲 Claude", leaf: "Node A"))
+        let direct: [String: Any] = ["metadata": ["destinationIP": "1.1.1.1", "destinationPort": "443", "specialProxy": "🧲 Claude"], "chains": ["🧲 Claude", "Node A", "DIRECT"]]
+        XCTAssertFalse(ClashDNSPathEvidence.confirmsChains([direct], upstreams: ["1.1.1.1"], group: "🧲 Claude", leaf: "Node A"))
+    }
 }
 
 private final class ObservationBackend: ClashNetworkModeBackend {
