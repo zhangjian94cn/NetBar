@@ -1,8 +1,8 @@
 {
   "version": 1,
-  "provider": "forgejo",
+  "provider": "gitlab",
   "remote": "personal",
-  "profile": "netbar",
+  "profile": "netbar-gitlab",
   "required_checks": [
     "validate/pr"
   ],
