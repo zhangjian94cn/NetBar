@@ -148,6 +148,20 @@ final class PopoverPresentationTests: XCTestCase {
 
     // MARK: - Outlet presentation
 
+    func testWiFiHeroDescribesWorkingOutletWhileMiniNeedsHelp() {
+        let wifi = outletSnapshot(linkState: .connected, gatewayState: .sharingManualPending)
+        let facts = NetworkOutletPresentation(snapshot: wifi, helperStatus: nil,
+            proofLevel: .activeVerified, failoverPhase: .temporaryWiFi, routePreference: .miniPreferred,
+            requiresManualRecovery: false, dnsFacts: nil, applicationFacts: nil)
+        XCTAssertEqual(facts.heroState, .ok)
+        XCTAssertEqual(facts.sharingStateDot, .warning)
+        XCTAssertEqual(facts.addressText, "Wi-Fi · en0")
+        let waiting = NetworkOutletPresentation(snapshot: nil, helperStatus: nil,
+            proofLevel: .unavailable, failoverPhase: .temporaryWiFi, routePreference: .miniPreferred,
+            requiresManualRecovery: false, dnsFacts: nil, applicationFacts: nil)
+        XCTAssertEqual(waiting.proofDetail, "等待 Wi-Fi 接管")
+    }
+
     func testUnsampledOutletFactsAreUnknownRatherThanWarnings() {
         let presentation = NetworkOutletPresentation(
             snapshot: nil,

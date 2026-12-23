@@ -218,6 +218,16 @@ struct MacMiniHelperStatus: Codable, Equatable {
 
     var gatewayState: MacMiniGatewayState { gatewayState(at: Date()) }
 
+    /// Only a current, corroborated outage can bypass expensive, potentially misleading URL probes.
+    func confirmedForwardingLoss(at now: Date) -> Bool {
+        guard protocolVersion == 5, let guardian, guardianIsFresh(at: now), !evidenceConflict,
+              guardian.generation == guardianGeneration, guardian.observedAt == guardianObservedAt,
+              !forwardingEnabled, !guardianContradictsLiveFacts(guardian),
+              guardian.state == .sharingRecovering || guardian.state == .sharingManualPending
+        else { return false }
+        return gatewayState(at: now) == guardian.state
+    }
+
     /// A frozen status file (dead Guardian) keeps its old facts; the helper reads the live ones.
     /// Any disagreement means the verdict is not about the Mini as it is now.
     private func guardianContradictsLiveFacts(_ guardian: MacMiniGuardianStatus) -> Bool {

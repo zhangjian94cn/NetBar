@@ -18,6 +18,7 @@ class StatusBarController: NSObject, NSWindowDelegate {
     private var panel: NSPanel?
     private let coordinator: MonitorCoordinator
     private var titleSubscription: AnyCancellable?
+    private var protectionSubscription: AnyCancellable?
     private var globalEventMonitor: Any?
     private var localEventMonitor: Any?
 
@@ -28,6 +29,19 @@ class StatusBarController: NSObject, NSWindowDelegate {
         coordinator.onSettingsOpened = { [weak self] in self?.closePanel() }
         setupStatusItem()
         startUpdatingTitle()
+        #if !APP_STORE
+        let network = coordinator.networkModeController
+        protectionSubscription = network.$routeSafetyHealth.combineLatest(network.$routePreference)
+            .map { health, preference in
+                preference == .miniPreferred && health.offersInstaller ? health.message : nil
+            }
+            .removeDuplicates()
+            .sink { [weak self] notice in
+                self?.statusBarView.protectionWarning = notice != nil
+                self?.statusItem.button?.toolTip = notice
+                self?.statusItem.button?.setAccessibilityLabel(notice.map { "NetBar · \($0)" } ?? "NetBar")
+            }
+        #endif
         setupEventMonitors()
         #if DEBUG
         if ProcessInfo.processInfo.environment["NETBAR_CAPTURE_POPOVER_PATH"] != nil {

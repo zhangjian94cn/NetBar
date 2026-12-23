@@ -24,6 +24,18 @@ struct NetworkModeCard: View {
         ScrollView(.vertical, showsIndicators: true) {
             VStack(alignment: .leading, spacing: PopoverVisualStyle.blockSpacing) {
                 hero
+                if let message = controller.routeSafetyHealth.message {
+                    PopoverBanner(message: message, icon: "shield.slash") {
+                        if controller.routeSafetyHealth.offersInstaller {
+                            Button("安装或修复") { controller.installAutomationHelper() }
+                                .buttonStyle(.link)
+                                .disabled(MonitorCoordinator.isVisualCaptureRun || controller.isSwitching || controller.isProvisioning)
+                        }
+                    }
+                }
+                if let advice = controller.sharingAdvice {
+                    PopoverBanner(message: advice, icon: "cable.connector")
+                }
                 evidenceGrid
                     .padding(PopoverVisualStyle.cardPadding)
                     .popoverSurface()
@@ -32,7 +44,7 @@ struct NetworkModeCard: View {
                     .foregroundColor(PopoverVisualStyle.secondaryText)
                 modeSelector
 
-                if let policyMessage = controller.policyMessage, !policyMessage.isEmpty {
+                if let policyMessage = controller.policyMessage, !policyMessage.isEmpty, policyMessage != controller.errorMessage {
                     Text(policyMessage)
                         .font(PopoverVisualStyle.Typography.caption)
                         .foregroundColor(PopoverVisualStyle.secondaryText)
@@ -160,7 +172,7 @@ struct NetworkModeCard: View {
             }
         }
 
-        if shouldOfferProvisioning {
+        if controller.routeSafetyHealth == .ready, shouldOfferProvisioning {
             PopoverActionButton(
                 title: "初始化/修复链路",
                 icon: "wrench.and.screwdriver",
@@ -168,19 +180,14 @@ struct NetworkModeCard: View {
             ) {
                 controller.initializeFixedLink()
             }
-        } else if !controller.miniGuardianAvailable {
+        } else if controller.routeSafetyHealth == .ready, !controller.miniGuardianAvailable,
+                  let helper = controller.miniHelperStatus, helper.guardian == nil || helper.guardianNeedsUpdate {
             PopoverActionButton(
                 title: "安装/更新 Mini 自愈组件",
                 icon: "arrow.triangle.2.circlepath",
                 isDisabled: controller.isSwitching || controller.isProvisioning
             ) {
                 controller.initializeFixedLink()
-            }
-        }
-
-        if !controller.automationHelperAvailable {
-            PopoverActionButton(title: "安装自动切换组件", icon: "lock.shield") {
-                controller.installAutomationHelper()
             }
         }
 
@@ -228,6 +235,13 @@ struct NetworkModeCard: View {
         let facts = presentation
         return VStack(spacing: 0) {
             Divider()
+            PopoverFactRow(
+                title: "本机切换组件",
+                value: controller.routeSafetyHealth == .ready ? "已就绪" :
+                    (controller.routeSafetyHealth == .checking ? "检查中" : "暂不可用"),
+                state: controller.routeSafetyHealth == .ready ? .ok : .warning,
+                compact: true
+            )
             PopoverFactRow(
                 title: "固定管理链路",
                 value: facts.managementValue,

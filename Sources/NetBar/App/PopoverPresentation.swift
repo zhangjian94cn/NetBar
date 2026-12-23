@@ -225,12 +225,18 @@ struct NetworkOutletPresentation: Equatable {
 
         if requiresManualRecovery {
             heroState = .fault
+        } else if snapshot?.effectiveMode == .localWiFi {
+            switch proofLevel {
+            case .activeVerified: heroState = .ok
+            case .unavailable: heroState = hasConnectivityFailure ? .warning : .unknown
+            default: heroState = .warning
+            }
         } else if let snapshot {
             switch snapshot.linkState {
             case .unavailable, .disconnected:
                 heroState = .fault
             case .connected:
-                heroState = snapshot.gatewayState == .ready && snapshot.isConsistent ? .ok : .warning
+                heroState = snapshot.gatewayState == .ready && snapshot.isConsistent && proofLevel == .activeVerified ? .ok : .warning
             case .addressNotProvisioned, .miniUnreachable:
                 heroState = .warning
             }
@@ -248,7 +254,9 @@ struct NetworkOutletPresentation: Equatable {
             linkText = "正在检测雷雳链路"
         }
 
-        addressText = Self.addressText(local: snapshot?.bridgeIPv4, mini: snapshot?.miniGateway)
+        addressText = snapshot?.effectiveMode == .localWiFi
+            ? (snapshot?.wifiDevice.map { "Wi-Fi · \($0)" } ?? "Wi-Fi")
+            : Self.addressText(local: snapshot?.bridgeIPv4, mini: snapshot?.miniGateway)
 
         linkValue = snapshot?.physicalLinkActive.map { $0 ? "设备已连接" : "雷雳未连接" }
             ?? snapshot?.linkState.displayName ?? "待检测"
@@ -258,6 +266,8 @@ struct NetworkOutletPresentation: Equatable {
 
         if let helperStatus, !helperStatus.sharingIntentEnabled {
             sharingValue = "互联网共享未开启"
+        } else if helperStatus?.confirmedForwardingLoss(at: Date()) == true {
+            sharingValue = "共享转发已停止"
         } else if snapshot?.gatewayState == .unknown {
             sharingValue = "共享状态未知"
         } else {
@@ -267,7 +277,8 @@ struct NetworkOutletPresentation: Equatable {
         // own reason (which fact is missing) rather than a gateway address that is not there.
         let guardianReason = helperStatus?.guardian?.lastError?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if helperStatus?.sharingIntentEnabled == false || snapshot?.gatewayState == .sharingManualPending {
+        if helperStatus?.sharingIntentEnabled == false || snapshot?.gatewayState == .sharingManualPending ||
+            helperStatus?.gatewayState == .sharingManualPending {
             sharingDetail = "Mac mini：系统设置 → 通用 → 共享"
         } else if let state = snapshot?.gatewayState, state != .ready, state != .unknown,
                   let guardianReason, !guardianReason.isEmpty {
@@ -284,7 +295,16 @@ struct NetworkOutletPresentation: Equatable {
         case .degradedActive: proofValue = "受限可用"
         case .unavailable: proofValue = hasConnectivityFailure ? "未通过" : "尚未验证"
         }
-        proofDetail = failoverPhase.displayName
+        if failoverPhase == .miniActive, proofLevel != .activeVerified {
+            proofDetail = snapshot?.effectiveMode?.displayName ?? "等待确认出口"
+        } else if (failoverPhase == .temporaryWiFi || failoverPhase == .stableWiFiFallback),
+           snapshot?.effectiveMode != .localWiFi {
+            proofDetail = "等待 Wi-Fi 接管"
+        } else if routePreference == .localWiFi, snapshot?.effectiveMode == .localWiFi {
+            proofDetail = routePreference.displayName
+        } else {
+            proofDetail = failoverPhase.displayName
+        }
         switch proofLevel {
         case .activeVerified: proofStateDot = .ok
         case .preflightEligible, .routeEligible, .degradedActive: proofStateDot = .warning

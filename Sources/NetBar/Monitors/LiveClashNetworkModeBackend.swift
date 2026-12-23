@@ -139,15 +139,46 @@ final class LiveClashNetworkModeBackend: ClashNetworkModeBackend {
     private let access = MihomoControllerAccess()
     private let home = FileManager.default.homeDirectoryForCurrentUser
 
+    private let selectorCache = NSCache<NSString, NSDictionary>()
+
+    // The manifest fingerprints the root and automatic groups. Manual navigation
+    // groups are pinned by the profile digest. Parse the same bytes once per revision.
+    func verifiedSelectors(file: URL, digest: String) throws -> [String: String] {
+        if let cached = selectorCache.object(forKey: digest as NSString) as? [String: String] { return cached }
+        let script = """
+        require 'yaml'; require 'json'; require 'date'; require 'digest'
+        data = File.binread(ARGV[0])
+        abort unless Digest::SHA256.hexdigest(data) == ARGV[1]
+        profile = YAML.safe_load(data.force_encoding('UTF-8'), permitted_classes: [Time, Date], aliases: true)
+        groups = {}
+        profile.fetch('proxy-groups').each do |group|
+          next unless group['type'] == 'select'
+          name = group.fetch('name')
+          abort if groups.key?(name)
+          groups[name] = Digest::SHA256.hexdigest(JSON.generate(group.fetch('proxies')))
+        end
+        puts JSON.generate(groups)
+        """
+        let result = BoundedCommand.run("/usr/bin/ruby", ["-e", script, file.path, digest], timeout: 2)
+        guard result.exitCode == 0, let groups = try? JSONDecoder().decode([String: String].self, from: Data(result.stdout.utf8))
+        else { throw ClashModeFailure("无法核对统一出口的分组成员") }
+        selectorCache.countLimit = 2
+        selectorCache.setObject(groups as NSDictionary, forKey: digest as NSString)
+        return groups
+    }
+
     func manifest() throws -> ClashModeManifest {
         let url = home.appendingPathComponent("Library/Application Support/NetBar/ClashModes/manifest.json")
-        let manifest = try JSONDecoder().decode(ClashModeManifest.self, from: Data(contentsOf: url))
+        var manifest = try JSONDecoder().decode(ClashModeManifest.self, from: Data(contentsOf: url))
         for mode in [ClashNetworkMode.companyCoexistence, .unifiedEgress] {
             let entry = try manifest.entry(for: mode)
             let file = URL(fileURLWithPath: manifest.configRoot).appendingPathComponent("profiles").appendingPathComponent(entry.profileFile)
             let data = try Data(contentsOf: file)
             guard SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == entry.sourceSHA256 else {
                 throw ClashModeFailure("\(entry.displayName) 源文件已变化，请刷新双配置登记后重试")
+            }
+            if mode == .unifiedEgress {
+                manifest.verifiedSelectors = try verifiedSelectors(file: file, digest: entry.sourceSHA256)
             }
             guard entry.expectedIPv6 != nil, entry.expectedDNSSHA256?.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil,
                   entry.expectedTunPolicy != nil,
@@ -164,6 +195,16 @@ final class LiveClashNetworkModeBackend: ClashNetworkModeBackend {
             }
         }
         return manifest
+    }
+
+    // Match the profile owner's ruleKey only for its registered three-term AND.
+    // Do not erase arbitrary operators, grouping, address ranges, or ordering.
+    static func normalizedPayload(_ payload: String, type: String) -> String {
+        if type.hasPrefix("DOMAIN") || type == "GEOIP" { return payload.lowercased() }
+        guard type == "AND",
+              let match = payload.wholeMatch(of: #/\(\(IP-?CIDR,([0-9.]+/32)\)(?:,| && )\(NETWORK,(TCP|UDP)\)(?:,| && )\(DST-?PORT,([0-9]+)\)\)/#.ignoresCase())
+        else { return payload }
+        return #"[["IPCIDR","\#(match.1)"],["NETWORK","\#(match.2.uppercased())"],["DSTPORT","\#(match.3)"]]"#
     }
 
     func runtime() throws -> ClashModeRuntime {
@@ -192,8 +233,7 @@ final class LiveClashNetworkModeBackend: ClashNetworkModeBackend {
         let port = config["mixed-port"] as? Int ?? 7897
         let ruleKeys = rules.map { rule -> [String] in
             let type = (rule["type"] as? String ?? "").replacingOccurrences(of: "-", with: "").uppercased().replacingOccurrences(of: "IPCIDR6", with: "IPCIDR")
-            var payload = rule["payload"] as? String ?? ""
-            if type.hasPrefix("DOMAIN") || type == "GEOIP" { payload = payload.lowercased() }
+            let payload = Self.normalizedPayload(rule["payload"] as? String ?? "", type: type)
             return [type, payload, rule["proxy"] as? String ?? ""]
         }
         let ruleData = try JSONSerialization.data(withJSONObject: ruleKeys, options: [.withoutEscapingSlashes])
@@ -283,8 +323,8 @@ final class LiveClashNetworkModeBackend: ClashNetworkModeBackend {
         return SHA256.hash(data: Data(parts.joined(separator: "\n").utf8)).map { String(format: "%02x", $0) }.joined()
     }
     private func json(_ data: Data?) -> [String: Any]? { guard let data else { return nil }; return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] }
-    private func runtimeGeneratedPolicy(root: String) throws -> (dnsSHA256: String, tun: [String: Any]) {
-        let script = "require 'yaml';require 'json';x=YAML.safe_load(File.read(ARGV[0]),aliases:true)||{};def canon(x);case x;when Hash;x.keys.sort.to_h{|k|[k,canon(x[k])]};when Array;x.map{|v|canon(v)};else;x;end;end;puts JSON.generate({dns:JSON.generate(canon(x['dns']||{})),tun:x['tun']||{}})"
+    func runtimeGeneratedPolicy(root: String) throws -> (dnsSHA256: String, tun: [String: Any]) {
+        let script = "require 'yaml';require 'json';require 'date';x=YAML.safe_load(File.read(ARGV[0]),permitted_classes:[Time,Date],aliases:true)||{};def canon(x);case x;when Hash;x.keys.sort.to_h{|k|[k,canon(x[k])]};when Array;x.map{|v|canon(v)};else;x;end;end;puts JSON.generate({dns:JSON.generate(canon(x['dns']||{})),tun:x['tun']||{}})"
         let result = BoundedCommand.run("/usr/bin/ruby", ["-e", script, URL(fileURLWithPath: root).appendingPathComponent("clash-verge.yaml").path], timeout: 2, outputLimit: 2_000_000)
         guard result.exitCode == 0, let data = result.stdout.data(using: .utf8), let generated = json(data), let dns = generated["dns"] as? String,
               let tun = generated["tun"] as? [String: Any] else { throw ClashModeFailure("无法核对已生成运行配置的 DNS/TUN 策略") }

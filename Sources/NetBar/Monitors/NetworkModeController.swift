@@ -59,6 +59,11 @@ struct NetworkModeSnapshot: Equatable {
     var gatewayState: MacMiniGatewayState
     var physicalLinkActive: Bool? = nil
     var observedAt: Date? = nil
+    var miniEvidence: MacMiniHelperStatus? = nil
+
+    func forwardingLost(at date: Date) -> Bool {
+        linkState == .connected && miniEvidence?.confirmedForwardingLoss(at: date) == true
+    }
 
     var serviceNames: [String] {
         services.map(\.name)
@@ -352,7 +357,15 @@ final class LiveNetworkModeSystemProvider: NetworkModeSystemProviding {
     }
 
     func readLocalSnapshot() throws -> NetworkModeSnapshot { try collectSnapshot(qualify: false) }
-    func qualifySnapshot(_ local: NetworkModeSnapshot) throws -> NetworkModeSnapshot { try readSnapshot() }
+    func qualifySnapshot(_ local: NetworkModeSnapshot) throws -> NetworkModeSnapshot {
+        // Bound HTTPS establishes reachability, but an inactive Mini also needs a
+        // fresh sharing verdict before it earns any time towards an automatic return.
+        var qualified = try readSnapshot()
+        if qualified.effectiveMode != .macMiniGateway, qualified.gatewayState == .ready {
+            qualified.gatewayState = qualified.miniEvidence?.gatewayState ?? .remoteStatusUnavailable
+        }
+        return qualified
+    }
     func readSnapshot() throws -> NetworkModeSnapshot { try collectSnapshot(qualify: true) }
     private func collectSnapshot(qualify: Bool) throws -> NetworkModeSnapshot {
         let orderResult = commandRunner.run(
@@ -455,21 +468,24 @@ final class LiveNetworkModeSystemProvider: NetworkModeSystemProviding {
             linkState = .connected
         }
 
+        var remoteStatus: MacMiniHelperStatus?
         let gatewayState: MacMiniGatewayState
         if !qualify || linkState != .connected {
             gatewayState = .unknown
         } else if bridgeIPv4 == nil || gateway == nil || gateway == "0.0.0.0" {
             // No lease yet.  The Mini's own verdict says whether that is a Mini problem (surface
             // it) or just DHCP still negotiating (keep waiting).
-            gatewayState = Self.missingLeaseGatewayState(remote: readMacMiniHelperStatus()?.gatewayState)
+            remoteStatus = readMacMiniHelperStatus()
+            gatewayState = Self.missingLeaseGatewayState(remote: remoteStatus?.gatewayState)
         } else {
             // Take the cheap, decisive remote evidence first.  A managed upstream can reject
             // every bound-direct probe, and those burn the whole round budget; reading the
             // helper afterwards would then be killed by the parent deadline and report
             // `remoteStatusUnavailable` for a Mini that is provably healthy.
-            let remoteStatus = readMacMiniHelperStatus()
+            remoteStatus = readMacMiniHelperStatus()
             let device = thunderboltService?.device ?? "bridge0"
-            let hasBoundEgress = Self.boundDirectEgressReady(
+            let confirmedLoss = remoteStatus?.confirmedForwardingLoss(at: Date()) == true
+            let hasBoundEgress = !confirmedLoss && Self.boundDirectEgressReady(
                 device: device,
                 physicalDefaultInterface: physicalDefaultInterface,
                 targets: profile.httpsProbeTargets
@@ -512,7 +528,8 @@ final class LiveNetworkModeSystemProvider: NetworkModeSystemProviding {
             linkState: linkState,
             gatewayState: gatewayState,
             physicalLinkActive: bridgeActive,
-            observedAt: Date()
+            observedAt: Date(),
+            miniEvidence: remoteStatus
         )
     }
 
@@ -870,7 +887,8 @@ final class NetworkModeController: ObservableObject {
     @Published private(set) var routePreference: NetworkRoutePreference
     @Published private(set) var policyMessage: String?
     @Published private(set) var stabilizationRemaining: Int?
-    @Published private(set) var automationHelperAvailable = false
+    @Published private(set) var routeSafetyHealth: RouteSafetyHealth = .checking
+    private var lastRouteSafetyHealth: RouteSafetyHealth = .checking
     @Published private(set) var miniGuardianAvailable = false
     @Published private(set) var wifiCandidates: [NetworkAccessCandidate] = []
     @Published private(set) var wifiLocationAccess: WiFiLocationAccessState = .notDetermined
@@ -983,6 +1001,14 @@ final class NetworkModeController: ObservableObject {
         self.knownMiniGuardianAvailable = guardianKnown
     }
 
+    var sharingAdvice: String? {
+        guard let status = miniHelperStatus, status.confirmedForwardingLoss(at: now()) else { return nil }
+        if status.gatewayState(at: now()) == .sharingManualPending {
+            return "Mac mini 已停止转发。请在 Mini 的系统设置 → 通用 → 共享中重新开启互联网共享。"
+        }
+        return "Mac mini 已停止转发，正在等待共享恢复。"
+    }
+
     func beginObserving() {
         refresh()
     }
@@ -991,14 +1017,8 @@ final class NetworkModeController: ObservableObject {
 
     func startPolicyMonitoring() {
         guard DistributionFlavor.current.supportsNetworkModeSwitch else { return }
-        workQueue.async { [weak self] in
-            guard let self else { return }
-            let available = self.routeSafetyController.status() != nil
-            _ = self.routeSafetyController.ensureManagementAlias()
-            DispatchQueue.main.async { self.automationHelperAvailable = available }
-        }
-        reconcilePendingRouteTransaction()
-        refresh()
+        guard policyTimer == nil else { return }
+        // The first policy round inspects the helper and reconciles any pending write.
         refreshWiFiCandidates()
         wifiCandidateController.startMonitoring { [weak self] in
             DispatchQueue.main.async {
@@ -1024,7 +1044,6 @@ final class NetworkModeController: ObservableObject {
                 self.schedulePolicyCheckAfterNetworkChange(event, fallbackDelay: reaction.delay)
             }
         }
-        guard policyTimer == nil else { return }
         let timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             self?.performPolicyCheck()
         }
@@ -1116,17 +1135,19 @@ final class NetworkModeController: ObservableObject {
                     // "共享状态未知 / 受限在线" every time the popover opens.  Carry the last
                     // qualified verdict forward while the link facts still match it.
                     var merged = snapshot
-                    if merged.gatewayState == .unknown,
+                    merged.miniEvidence = helperStatus
+                    if helperStatus?.confirmedForwardingLoss(at: self.now()) == true {
+                        merged.gatewayState = helperStatus?.gatewayState(at: self.now()) ?? .unknown
+                    } else if merged.gatewayState == .unknown,
                        let previous = self.snapshot,
                        previous.gatewayState != .unknown,
                        previous.linkState == merged.linkState,
+                       previous.bridgeIPv4 == merged.bridgeIPv4, previous.miniGateway == merged.miniGateway,
                        previous.effectiveMode == merged.effectiveMode {
                         merged.gatewayState = previous.gatewayState
                     }
                     self.snapshot = merged
                     self.miniHelperStatus = helperStatus
-                    // While the Mini is already the outlet the switch-back gate never runs, so
-                    // this is the only place an old (still relaunching) Guardian gets noticed.
                     // Keep the update button honest from whatever the helper just reported.
                     if let helperStatus, helperStatus.guardian != nil {
                         let guardianCurrent = !helperStatus.guardianNeedsUpdate
@@ -1134,9 +1155,6 @@ final class NetworkModeController: ObservableObject {
                             self.miniGuardianAvailable = guardianCurrent
                             self.recordMiniGuardianAvailability(guardianCurrent)
                         }
-                    }
-                    if !self.requiresManualRecovery {
-                        self.errorMessage = nil
                     }
                 case .failure(let error):
                     self.errorMessage = error.localizedDescription
@@ -1308,14 +1326,15 @@ final class NetworkModeController: ObservableObject {
                 return
             }
 
-            let previousMode = (try? self.provider.readSnapshot())?.effectiveMode
-            let helperAvailable = self.routeSafetyController.status() != nil
+            let inspection = self.inspectRouteSafety()
+            let helperAvailable = inspection.health == .ready
+            let previousMode = (try? self.provider.readLocalSnapshot())?.effectiveMode
             let helperResult = helperAvailable
                 ? self.routeSafetyController.apply(.macMiniGateway)
                 : NetworkModeCommandResult(
                     exitCode: 1,
                     standardOutput: "",
-                    standardError: "请先安装或更新自动切换组件；完成一次管理员授权后，普通切换不再请求密码"
+                    standardError: inspection.health.message ?? "暂时无法切换"
                 )
             var outcome: NetworkModeSwitchOutcome
             if helperAvailable {
@@ -1333,8 +1352,10 @@ final class NetworkModeController: ObservableObject {
                         afterRebind: rebindResult == .succeeded
                     ).routedInternetReady
                 let verified = dataPlaneVerified && self.routeSafetyController.commit().succeeded
-                if helperResult.succeeded && !verified {
-                    _ = self.routeSafetyController.rollback()
+                if helperResult.succeeded && !verified && !self.routeSafetyController.rollback().succeeded {
+                    self.reportRollbackFailure()
+                    DispatchQueue.main.async { self.isSwitching = false }
+                    return
                 }
                 outcome = NetworkModeSwitchOutcome(
                     kind: verified ? .success : .failed,
@@ -1344,19 +1365,27 @@ final class NetworkModeController: ObservableObject {
             } else {
                 outcome = NetworkModeSwitchOutcome(
                     kind: .failed,
-                    snapshot: try? self.provider.readSnapshot(),
+                    snapshot: try? self.provider.readLocalSnapshot(),
                     message: helperResult.combinedMessage
                 )
             }
-            if !outcome.succeeded {
-                _ = self.fallbackToVerifiedWiFi(
+            if !outcome.succeeded, helperAvailable {
+                let restored = self.fallbackToVerifiedWiFi(
                     at: self.now(),
                     reason: "手动切换 Mac mini 验证失败",
                     automatic: false
                 )
+                if !restored, let failure = self.fallbackFailureMessage {
+                    DispatchQueue.main.async {
+                        self.isSwitching = false
+                        if !self.requiresManualRecovery { self.errorMessage = failure }
+                    }
+                    return
+                }
             }
+            let finalSnapshot = outcome.succeeded ? outcome.snapshot : try? self.provider.readLocalSnapshot()
             DispatchQueue.main.async {
-                self.snapshot = outcome.snapshot ?? self.snapshot
+                self.snapshot = finalSnapshot ?? self.snapshot
                 self.errorMessage = outcome.message
                 self.requiresManualRecovery = outcome.kind == .recoveryRequired
                 self.currentUnderlayVerified = outcome.succeeded
@@ -1413,8 +1442,12 @@ final class NetworkModeController: ObservableObject {
             guard let self else { return }
             if force { self.nextWiFiFallbackAttemptAt = nil }
 
-            self.reconcilePendingRouteTransactionNow()
+            let inspection = self.inspectRouteSafety()
             guard !context.isStopped else { return }
+            if let pending = inspection.status, pending.pendingTransaction {
+                self.reconcilePendingRouteTransaction(pending)
+                return // Never perform a second write using evidence from before recovery.
+            }
             let preference = self.currentPreference()
 
             let finished = DispatchSemaphore(value: 0)
@@ -1438,7 +1471,15 @@ final class NetworkModeController: ObservableObject {
                     }
                 }
             }
-            guard let local = try? self.provider.readLocalSnapshot(), !context.isStopped else { return }
+            guard var local = try? self.provider.readLocalSnapshot(), !context.isStopped else { return }
+            let helperAvailable = inspection.health == .ready
+            if local.linkState == .addressNotProvisioned, helperAvailable,
+               inspection.status?.managementAddressReady != true,
+               self.routeSafetyController.ensureManagementAlias().succeeded {
+                // A restored alias is not a reason to leave a healthy outlet.
+                guard let repaired = try? self.provider.readLocalSnapshot(), !context.isStopped else { return }
+                local = repaired
+            }
             let current: NetworkModeSnapshot
             if local.linkState == .disconnected || local.linkState == .unavailable || local.linkState == .addressNotProvisioned {
                 current = local
@@ -1448,15 +1489,38 @@ final class NetworkModeController: ObservableObject {
             guard !context.isStopped else { return }
             let checkDate = self.now()
             _ = self.rebindMihomoUnderlayIfNeeded(snapshot: current, previousHint: nil, at: checkDate)
-            guard preference == .miniPreferred else { return }
-            self.policyState.clearExpiredCircuitBreaker(at: checkDate)
-            self.persistPolicyState()
-            let helperAvailable = self.routeSafetyController.status() != nil
-            if current.linkState == .addressNotProvisioned { _ = self.routeSafetyController.ensureManagementAlias() }
+            if let status = current.miniEvidence, status.guardian != nil,
+               self.knownMiniGuardianAvailable != !status.guardianNeedsUpdate {
+                self.recordMiniGuardianAvailability(!status.guardianNeedsUpdate)
+            }
             let guardianAvailable = self.knownMiniGuardianAvailable
             DispatchQueue.main.async { [weak self] in
+                guard !context.isCancelled else { return }
                 self?.miniGuardianAvailable = guardianAvailable
+                self?.miniHelperStatus = current.miniEvidence
             }
+
+            guard preference == .miniPreferred else {
+                // Manual Wi-Fi suppresses route writes, not observation of the outlet in use.
+                if let mode = current.effectiveMode {
+                    let device = mode == .localWiFi ? current.wifiDevice : current.thunderboltDevice
+                    if let device {
+                        let probe = self.connectivityProber.probe(interfaceName: device)
+                        self.publishConnectivityFacts(probe)
+                    }
+                }
+                DispatchQueue.main.async { [weak self] in
+                    guard !context.isCancelled else { return }
+                    self?.snapshot = current
+                    if current.effectiveMode == nil {
+                        self?.currentUnderlayVerified = false
+                        self?.connectivityProofLevel = .unavailable
+                    }
+                }
+                return
+            }
+            self.policyState.clearExpiredCircuitBreaker(at: checkDate)
+            self.persistPolicyState()
 
             // A managed network can reject interface-bound direct HTTPS while the
             // selected TUN/proxy data plane remains healthy.  When Mini is already
@@ -1465,7 +1529,7 @@ final class NetworkModeController: ObservableObject {
             // qualifies an inactive Mini candidate and therefore cannot trigger a
             // speculative switch.
             if current.effectiveMode == .macMiniGateway,
-               current.gatewayState != .ready {
+               !current.forwardingLost(at: checkDate), current.gatewayState != .ready {
                 let activeProbe = self.connectivityProber.probe(
                     interfaceName: current.thunderboltDevice ?? "bridge0"
                 )
@@ -1517,20 +1581,22 @@ final class NetworkModeController: ObservableObject {
         helperAvailable: Bool,
         initialProbe: ConnectivityProbeResult? = nil
     ) {
-        let miniProbe = initialProbe ?? connectivityProber.probe(
-            interfaceName: current.thunderboltDevice ?? "bridge0"
+        // Keep the visible proof tied to the active outlet throughout the return window.
+        let onWiFi = current.effectiveMode == .localWiFi
+        let activeProbe = initialProbe ?? connectivityProber.probe(
+            interfaceName: onWiFi ? (current.wifiDevice ?? "en0") : (current.thunderboltDevice ?? "bridge0")
         )
-        publishConnectivityFacts(miniProbe)
+        publishConnectivityFacts(activeProbe)
         let boundMiniReachable = current.linkState == .connected && current.gatewayState == .ready
         let activeEndToEndVerified = current.effectiveMode == .macMiniGateway &&
-            miniProbe.physicalDefaultInterface == (current.thunderboltDevice ?? "bridge0") &&
-            miniProbe.proofLevel == .activeVerified
-        guard miniProbe.directInternetReady || boundMiniReachable || activeEndToEndVerified else {
+            activeProbe.physicalDefaultInterface == (current.thunderboltDevice ?? "bridge0") &&
+            activeProbe.proofLevel == .activeVerified
+        guard onWiFi || activeProbe.directInternetReady || boundMiniReachable || activeEndToEndVerified else {
             handleUnhealthySnapshot(current, at: checkDate, helperAvailable: helperAvailable)
             return
         }
         if current.effectiveMode == .macMiniGateway {
-            guard miniProbe.routedInternetReady else {
+            guard activeProbe.routedInternetReady else {
                 handleUnhealthySnapshot(current, at: checkDate, helperAvailable: helperAvailable)
                 return
             }
@@ -1539,9 +1605,8 @@ final class NetworkModeController: ObservableObject {
                 guard helperAvailable else {
                     publishPolicy(
                         snapshot: current,
-                        message: "Mac mini 出口正常 · 需安装自动切换组件以修复服务顺序",
+                        message: "Mac mini 出口正常，暂时无法修复服务顺序",
                         remaining: nil,
-                        helperAvailable: false,
                         isError: true,
                         activeCandidate: "Mac mini"
                     )
@@ -1552,13 +1617,15 @@ final class NetworkModeController: ObservableObject {
                       let reconciled = try? provider.readSnapshot(),
                       reconciled.verifies(.macMiniGateway),
                       routeSafetyController.commit().succeeded else {
-                    if orderResult.succeeded { _ = routeSafetyController.rollback() }
+                    if orderResult.succeeded && !routeSafetyController.rollback().succeeded {
+                        reportRollbackFailure()
+                        return
+                    }
                     eventLogger.record(event: "mini_service_order_reconcile", detail: "failed", candidateSSID: nil)
                     publishPolicy(
                         snapshot: current,
                         message: "Mac mini 出口正常 · 服务顺序修复失败",
                         remaining: nil,
-                        helperAvailable: true,
                         isError: true,
                         activeCandidate: "Mac mini"
                     )
@@ -1568,6 +1635,9 @@ final class NetworkModeController: ObservableObject {
                 eventLogger.record(event: "mini_service_order_reconcile", detail: "success", candidateSSID: nil)
             }
             policyState.recordHealthy(at: checkDate)
+            nextWiFiFallbackAttemptAt = nil
+            retryStep = 0
+            fallbackFailureMessage = nil
             lastLoggedFallbackFailureReason = nil
             let previousPhase = policyState.phase
             lastMiniReturnFailure = nil
@@ -1577,6 +1647,16 @@ final class NetworkModeController: ObservableObject {
                 eventLogger.record(event: "mini_active", detail: "fixed link and routed data plane verified", candidateSSID: nil)
             }
             publishPolicy(snapshot: activeSnapshot, message: "Mac mini 优先 · 当前出口正常", remaining: nil, activeCandidate: "Mac mini")
+            return
+        }
+        // A successful URL cannot contribute time to a return while the remote evidence
+        // is stale, contradicted or unavailable. During qualification the actual outlet is Wi-Fi.
+        if current.gatewayState != .ready ||
+            current.miniEvidence.map({ $0.gatewayState(at: checkDate) != .ready }) == true {
+            policyState.readySince = nil
+            miniQualifyingSamples = 0
+            policyState.beginWiFiFallback(at: checkDate)
+            publishPolicy(snapshot: current, message: "保持 Wi-Fi，等待 Mac mini 共享状态确认", remaining: nil)
             return
         }
         if let last = lastMiniQualificationAt,
@@ -1612,18 +1692,21 @@ final class NetworkModeController: ObservableObject {
             return
         }
         let remoteStatus = provider.readMacMiniHelperStatus()
+        let decisionTime = now()
         guard let remote = remoteStatus,
-              remote.gatewayState(at: checkDate) == .ready,
-              remote.guardianIsFresh(at: checkDate) else {
+              remote.gatewayState(at: decisionTime) == .ready,
+              remote.guardianIsFresh(at: decisionTime) else {
             let reason: String
             if let remote = remoteStatus {
-                let remoteState = remote.gatewayState(at: checkDate)
+                let remoteState = remote.gatewayState(at: decisionTime)
                 reason = remoteState != .ready
                     ? "remote=\(remoteState)"
                     : "guardian stale at \(remote.guardianObservedAt ?? "-")"
             } else {
                 reason = "remote status unreadable"
             }
+            policyState.readySince = nil
+            miniQualifyingSamples = 0
             eventLogger.record(event: "mini_qualification_blocked", detail: reason, candidateSSID: nil)
             publishPolicy(snapshot: current, message: "等待 Mac mini Guardian 确认共享稳定", remaining: nil)
             return
@@ -1637,7 +1720,7 @@ final class NetworkModeController: ObservableObject {
         }
         guard helperAvailable else {
             eventLogger.record(event: "mini_qualification_blocked", detail: "route safety helper unavailable", candidateSSID: nil)
-            publishPolicy(snapshot: current, message: "Mac mini 已恢复；需安装自动切换组件", remaining: nil, helperAvailable: false)
+            publishPolicy(snapshot: current, message: "Mac mini 已恢复，等待本机组件就绪", remaining: nil)
             return
         }
         guard currentPreference() == .miniPreferred else {
@@ -1701,19 +1784,22 @@ final class NetworkModeController: ObservableObject {
                 policyState.markMiniActive()
                 policyState.recordAutomaticReturn(at: checkDate)
                 persistPolicyState()
-                publishPolicy(snapshot: verified, message: "已自动切回 Mac mini", remaining: nil, helperAvailable: true, activeCandidate: "Mac mini")
+                publishPolicy(snapshot: verified, message: "已自动切回 Mac mini", remaining: nil, activeCandidate: "Mac mini")
                 Log.network.info("Mac mini 上游稳定 30 秒，已自动切回雷雳出口")
                 eventLogger.record(event: "automatic_return_to_mini", detail: "30-second stability and full data plane verified", candidateSSID: nil)
                 DispatchQueue.main.async { [weak self] in self?.onNetworkChanged() }
             } else {
-                if result.succeeded { _ = routeSafetyController.rollback() }
                 policyState.recordFailedAutomaticReturn(at: checkDate)
                 persistPolicyState()
+                if result.succeeded, !routeSafetyController.rollback().succeeded {
+                    reportRollbackFailure()
+                    return
+                }
                 let restored = fallbackToVerifiedWiFi(at: checkDate, reason: "自动切回验证失败", automatic: true)
                 let reason = lastMiniReturnFailure ?? "自动切回验证失败"
                 if !restored {
                     let refreshed = (try? provider.readSnapshot()) ?? current
-                    publishPolicy(snapshot: refreshed, message: "\(reason)；Wi-Fi 回退尚未完成验证", remaining: nil, helperAvailable: true, isError: true)
+                    publishPolicy(snapshot: refreshed, message: "\(reason)；Wi-Fi 回退尚未完成验证", remaining: nil, isError: true)
                 } else {
                     DispatchQueue.main.async { [weak self] in
                         self?.policyMessage = "\(reason)；已回退 Wi-Fi，等待重新验证"
@@ -1807,14 +1893,16 @@ final class NetworkModeController: ObservableObject {
             ? current.linkState.displayName
             : current.gatewayState.displayName
         if current.effectiveMode == .localWiFi,
-           current.intendedMode == .localWiFi {
+           current.intendedMode == .localWiFi || !helperAvailable {
             let wifiProbe = connectivityProber.probe(interfaceName: current.wifiDevice ?? "en0")
             publishConnectivityFacts(wifiProbe)
             if wifiProbe.routedInternetReady {
                 policyState.beginWiFiFallback(at: checkDate)
                 persistPolicyState()
                 let message: String
-                if current.gatewayState == .sharingForwardingUnavailable {
+                if current.gatewayState == .sharingManualPending {
+                    message = "Wi-Fi 保网 · 等待在 Mac mini 上恢复共享"
+                } else if current.gatewayState == .sharingForwardingUnavailable {
                     message = "Mac mini 共享转发未就绪；等待 Apple Internet Sharing 自行恢复，期间保持 Wi-Fi"
                 } else if current.gatewayState == .remoteEvidenceConflict {
                     message = "Mac mini 共享状态证据冲突；重新采样期间保持 Wi-Fi"
@@ -1829,19 +1917,23 @@ final class NetworkModeController: ObservableObject {
                     snapshot: current,
                     message: message,
                     remaining: fallbackRemaining(at: checkDate),
-                    helperAvailable: helperAvailable,
                     activeCandidate: activeCandidateName
                 )
                 return
             }
         }
+        // Missing privileges cannot be fixed by cycling through candidate networks.
+        guard helperAvailable else {
+            let issue = lastRouteSafetyHealth.message ?? "本机自动切换组件不可用"
+            publishPolicy(snapshot: current, message: "\(reason) · \(issue)", remaining: nil, isError: true)
+            return
+        }
         if let nextWiFiFallbackAttemptAt, nextWiFiFallbackAttemptAt > checkDate {
             let seconds = Int(ceil(nextWiFiFallbackAttemptAt.timeIntervalSince(checkDate)))
             publishPolicy(
                 snapshot: current,
-                message: "\(reason)；等待 Wi-Fi 或网络变化（\(seconds) 秒）",
+                message: "\(fallbackFailureMessage ?? reason) · \(seconds) 秒后重试",
                 remaining: fallbackRemaining(at: checkDate),
-                helperAvailable: helperAvailable,
                 isError: true
             )
             return
@@ -1859,12 +1951,11 @@ final class NetworkModeController: ObservableObject {
         if !restored {
             nextWiFiFallbackAttemptAt = now().addingTimeInterval([5.0, 15.0, 30.0][min(retryStep, 2)])
             retryStep += 1
-            let refreshed = (try? provider.readSnapshot()) ?? current
+            let refreshed = (try? provider.readLocalSnapshot()) ?? current
             publishPolicy(
                 snapshot: refreshed,
-                message: "\(reason)；白名单中没有可验证的 Wi-Fi",
+                message: "\(reason) · \(fallbackFailureMessage ?? "Wi-Fi 接管未完成")",
                 remaining: nil,
-                helperAvailable: helperAvailable,
                 isError: true
             )
         }
@@ -1878,6 +1969,13 @@ final class NetworkModeController: ObservableObject {
         keepRouteWhenSourceUnavailable: Bool = false
     ) -> Bool {
         fallbackFailureMessage = nil
+        if !automatic {
+            let inspection = inspectRouteSafety()
+            if inspection.health != .ready, (try? provider.readLocalSnapshot())?.verifies(.localWiFi) != true {
+                fallbackFailureMessage = inspection.health.message
+                return false
+            }
+        }
         let pinned = candidateStore.load()
         let wifi = wifiCandidateController.snapshot(pinnedSSIDs: pinned)
         var candidates = wifi.candidates.filter { $0.isPinned && $0.state != .unavailable }
@@ -1903,7 +2001,8 @@ final class NetworkModeController: ObservableObject {
             // Detached on purpose: the rescue writes the route, macOS posts a change, and the
             // parent round is superseded — abandoning a half-written rescue is worse than
             // finishing it.  15 seconds is the candidate budget from FR-005, now real.
-            let candidateContext = ProbeContext(generation: parent?.generation ?? 0, timeout: 15)
+            let candidateContext = ProbeContext(generation: parent?.generation ?? 0,
+                timeout: min(15, parent?.remaining ?? 15))
             ProbeContext.install(candidateContext)
             defer { ProbeContext.install(parent) }
             let wifiInterface = candidate.interfaceName.isEmpty ? "en0" : candidate.interfaceName
@@ -1941,18 +2040,17 @@ final class NetworkModeController: ObservableObject {
             let current = try? provider.readLocalSnapshot()
             var routeTransactionStarted = false
             if current?.effectiveMode != .localWiFi || current?.intendedMode != .localWiFi {
-                let helperAvailable = routeSafetyController.status() != nil
-                let routeResult: NetworkModeCommandResult
-                if helperAvailable {
-                    routeResult = routeSafetyController.apply(.localWiFi)
-                    routeTransactionStarted = routeResult.succeeded
-                } else {
-                    routeResult = .init(exitCode: 1, standardOutput: "", standardError: "自动切换组件未安装")
+                let inspection = inspectRouteSafety()
+                guard inspection.health == .ready, !candidateContext.isStopped else {
+                    fallbackFailureMessage = inspection.health.message ?? "Wi-Fi 切换验证超时"
+                    return false
                 }
+                let routeResult = routeSafetyController.apply(.localWiFi)
+                routeTransactionStarted = routeResult.succeeded
                 guard routeResult.succeeded else {
-                    fallbackFailureMessage = routeResult.combinedMessage.isEmpty ? "Wi-Fi 路由切换失败" : routeResult.combinedMessage
-                    eventLogger.record(event: "wifi_route_switch_failed", detail: routeResult.combinedMessage, candidateSSID: candidate.displayName)
-                    continue
+                    fallbackFailureMessage = "Wi-Fi 路由切换失败，请检查网络服务顺序"
+                    eventLogger.record(event: "wifi_route_switch_failed", detail: "exit=\(routeResult.exitCode)", candidateSSID: candidate.displayName)
+                    return false
                 }
             }
 
@@ -1963,11 +2061,13 @@ final class NetworkModeController: ObservableObject {
             let converged = routeTransactionStarted
                 ? awaitRouteConvergence(to: .localWiFi, budget: 8, qualify: false)
                 : ((try? provider.readLocalSnapshot()) ?? current)
-            guard let refreshed = converged ?? current,
+            guard var refreshed = converged ?? current,
                   refreshed.effectiveMode == .localWiFi,
                   refreshed.intendedMode == .localWiFi else {
-                if routeTransactionStarted, !keepRouteWhenSourceUnavailable {
-                    _ = routeSafetyController.rollback()
+                if routeTransactionStarted, !keepRouteWhenSourceUnavailable,
+                   !routeSafetyController.rollback().succeeded {
+                    reportRollbackFailure()
+                    return false
                 }
                 fallbackFailureMessage = "Wi-Fi 服务顺序已修改，但默认物理出口验证失败"
                 eventLogger.record(
@@ -1978,6 +2078,10 @@ final class NetworkModeController: ObservableObject {
                 continue
             }
 
+            if refreshed.gatewayState == .unknown, let evidence = current?.miniEvidence {
+                refreshed.miniEvidence = evidence
+                refreshed.gatewayState = evidence.gatewayState(at: now())
+            }
             publishPolicy(snapshot: refreshed, message: "Wi-Fi 已接管，正在验证", remaining: nil, activeCandidate: candidate.displayName)
             let rebindResult = rebindMihomoUnderlayIfNeeded(
                 snapshot: refreshed,
@@ -2010,12 +2114,18 @@ final class NetworkModeController: ObservableObject {
                     (keepRouteWhenSourceUnavailable && directProbe.hasLocalNetwork)
                 if physicalPathVerified {
                     guard routeSafetyController.commit().succeeded else {
-                        _ = routeSafetyController.rollback()
+                        guard routeSafetyController.rollback().succeeded else {
+                            reportRollbackFailure()
+                            return false
+                        }
                         fallbackFailureMessage = "Wi-Fi 路由事务提交失败"
                         continue
                     }
                 } else {
-                    _ = routeSafetyController.rollback()
+                    guard routeSafetyController.rollback().succeeded else {
+                        reportRollbackFailure()
+                        return false
+                    }
                     fallbackFailureMessage = "Wi-Fi 数据面验证失败，已恢复原服务顺序"
                     continue
                 }
@@ -2034,7 +2144,6 @@ final class NetworkModeController: ObservableObject {
                 snapshot: refreshed,
                 message: message,
                 remaining: fallbackRemaining(at: checkDate),
-                helperAvailable: routeSafetyController.status() != nil,
                 isError: !convergence,
                 activeCandidate: candidate.displayName
             )
@@ -2231,22 +2340,22 @@ final class NetworkModeController: ObservableObject {
         snapshot: NetworkModeSnapshot,
         message: String,
         remaining: Int?,
-        helperAvailable: Bool? = nil,
         isError: Bool = false,
         activeCandidate: String? = nil
     ) {
         let context = ProbeContext.current
+        let phase = policyState.phase
         DispatchQueue.main.async { [weak self] in
             guard context?.isCancelled != true else { return }
             guard let self else { return }
             self.snapshot = snapshot
             self.policyMessage = message
             self.stabilizationRemaining = remaining
-            self.failoverPhase = self.policyState.phase
+            self.failoverPhase = phase
             if let activeCandidate { self.activeCandidateName = activeCandidate }
-            if let helperAvailable { self.automationHelperAvailable = helperAvailable }
             if isError {
                 self.currentUnderlayVerified = false
+                if self.connectivityProofLevel == .activeVerified { self.connectivityProofLevel = .unavailable }
                 self.errorMessage = message
             } else if !self.requiresManualRecovery {
                 self.currentUnderlayVerified = self.connectivityProofLevel == .activeVerified
@@ -2255,78 +2364,107 @@ final class NetworkModeController: ObservableObject {
         }
     }
 
-    private func reconcilePendingRouteTransaction() {
-        workQueue.async { [weak self] in self?.reconcilePendingRouteTransactionNow() }
+    /// Inspect at evaluation start and before writes, on the same serial queue as transactions.
+    private func inspectRouteSafety() -> RouteSafetyInspection {
+        let inspection = routeSafetyController.inspect()
+        guard ProbeContext.current?.isStopped != true else { return inspection }
+        let health = inspection.health
+        if health != lastRouteSafetyHealth {
+            eventLogger.record(event: "route_safety_changed",
+                detail: "\(lastRouteSafetyHealth.rawValue)->\(health.rawValue)", candidateSSID: nil)
+            lastRouteSafetyHealth = health
+            nextWiFiFallbackAttemptAt = nil
+            retryStep = 0
+            policyState.readySince = nil
+            miniQualifyingSamples = 0
+        }
+        DispatchQueue.main.async { [weak self] in
+            if self?.routeSafetyHealth != health { self?.routeSafetyHealth = health }
+        }
+        return inspection
     }
 
-    private func reconcilePendingRouteTransactionNow() {
-            guard let status = self.routeSafetyController.status(), status.pendingTransaction else { return }
-            if status.pendingKind == "dns" {
-                let probe = self.connectivityProber.probe(interfaceName: status.wifiDevice)
-                self.publishConnectivityFacts(probe)
-                let verified = status.wifiDNSMode == "automatic" &&
-                    status.wifiDNSMiniDependent != true &&
-                    probe.dnsPath.systemResolutionReady &&
-                    probe.dnsPath.dependency != .miniDependent &&
-                    probe.routedInternetReady
-                let result = verified
-                    ? self.routeSafetyController.commit()
-                    : self.routeSafetyController.rollback()
-                self.eventLogger.record(
-                    event: "dns_transaction_recovered",
-                    detail: "\(verified ? "commit" : "rollback"): \(result.succeeded ? "success" : "failed")",
-                    candidateSSID: nil
-                )
-                if !result.succeeded {
-                    DispatchQueue.main.async {
-                        self.requiresManualRecovery = true
-                        self.errorMessage = "未完成的 DNS 事务无法自动恢复"
-                    }
-                }
-                return
-            }
-            let target: NetworkRouteMode
-            switch status.pendingTarget {
-            case "mini": target = .macMiniGateway
-            case "wifi": target = .localWiFi
-            default:
-                let rollback = self.routeSafetyController.rollback()
-                self.eventLogger.record(
-                    event: "route_transaction_recovered",
-                    detail: "invalid target rollback: \(rollback.succeeded ? "success" : "failed")",
-                    candidateSSID: nil
-                )
-                if !rollback.succeeded {
-                    DispatchQueue.main.async {
-                        self.requiresManualRecovery = true
-                        self.errorMessage = "路由事务目标损坏，且无法自动恢复"
-                    }
-                }
-                return
-            }
-            let snapshot = try? self.provider.readSnapshot()
-            let interface = target == .macMiniGateway
-                ? (snapshot?.thunderboltDevice ?? "bridge0")
-                : (snapshot?.wifiDevice ?? "en0")
-            let local = self.connectivityProber.probeLocal(interfaceName: interface)
-            // A pending Wi-Fi rescue must not restore a dead Mini just because overlay is still converging.
-            let verified = snapshot?.effectiveMode == target &&
-                (target == .localWiFi ? local.hasLocalNetwork :
-                    (snapshot?.verifies(target) == true && self.connectivityProber.probe(interfaceName: interface).routedInternetReady))
+    private func reportRollbackFailure() {
+        let message = "未能确认路由回滚，请在本机网络设置核对当前出口"
+        fallbackFailureMessage = message
+        eventLogger.record(event: "route_rollback_failed", detail: message, candidateSSID: nil)
+        let actual = try? provider.readLocalSnapshot()
+        DispatchQueue.main.async { [weak self] in
+            self?.requiresManualRecovery = true
+            self?.snapshot = actual
+            self?.currentUnderlayVerified = false
+            self?.connectivityProofLevel = .unavailable
+            self?.errorMessage = message
+        }
+    }
+
+    private func reconcilePendingRouteTransaction(_ status: RouteSafetyHelperStatus) {
+        if status.pendingKind == "dns" {
+            let probe = self.connectivityProber.probe(interfaceName: status.wifiDevice)
+            self.publishConnectivityFacts(probe)
+            let verified = status.wifiDNSMode == "automatic" &&
+                status.wifiDNSMiniDependent != true &&
+                probe.dnsPath.systemResolutionReady &&
+                probe.dnsPath.dependency != .miniDependent &&
+                probe.routedInternetReady
             let result = verified
                 ? self.routeSafetyController.commit()
                 : self.routeSafetyController.rollback()
             self.eventLogger.record(
-                event: "route_transaction_recovered",
+                event: "dns_transaction_recovered",
                 detail: "\(verified ? "commit" : "rollback"): \(result.succeeded ? "success" : "failed")",
                 candidateSSID: nil
             )
             if !result.succeeded {
                 DispatchQueue.main.async {
                     self.requiresManualRecovery = true
-                    self.errorMessage = "未完成的路由事务无法自动恢复"
+                    self.errorMessage = "未完成的 DNS 事务无法自动恢复"
                 }
             }
+            return
+        }
+        let target: NetworkRouteMode
+        switch status.pendingTarget {
+        case "mini": target = .macMiniGateway
+        case "wifi": target = .localWiFi
+        default:
+            let rollback = self.routeSafetyController.rollback()
+            self.eventLogger.record(
+                event: "route_transaction_recovered",
+                detail: "invalid target rollback: \(rollback.succeeded ? "success" : "failed")",
+                candidateSSID: nil
+            )
+            if !rollback.succeeded {
+                DispatchQueue.main.async {
+                    self.requiresManualRecovery = true
+                    self.errorMessage = "路由事务目标损坏，且无法自动恢复"
+                }
+            }
+            return
+        }
+        let snapshot = try? self.provider.readSnapshot()
+        let interface = target == .macMiniGateway
+            ? (snapshot?.thunderboltDevice ?? "bridge0")
+            : (snapshot?.wifiDevice ?? "en0")
+        let local = self.connectivityProber.probeLocal(interfaceName: interface)
+        // A pending Wi-Fi rescue must not restore a dead Mini just because overlay is still converging.
+        let verified = snapshot?.effectiveMode == target &&
+            (target == .localWiFi ? local.hasLocalNetwork :
+                (snapshot?.verifies(target) == true && self.connectivityProber.probe(interfaceName: interface).routedInternetReady))
+        let result = verified
+            ? self.routeSafetyController.commit()
+            : self.routeSafetyController.rollback()
+        self.eventLogger.record(
+            event: "route_transaction_recovered",
+            detail: "\(verified ? "commit" : "rollback"): \(result.succeeded ? "success" : "failed")",
+            candidateSSID: nil
+        )
+        if !result.succeeded {
+            DispatchQueue.main.async {
+                self.requiresManualRecovery = true
+                self.errorMessage = "未完成的路由事务无法自动恢复"
+            }
+        }
     }
 
     private func fallbackRemaining(at date: Date) -> Int? {
@@ -2360,7 +2498,8 @@ final class NetworkModeController: ObservableObject {
         } else {
             userDefaults.removeObject(forKey: Self.lastAutomaticReturnKey)
         }
-        DispatchQueue.main.async { [weak self] in self?.failoverPhase = self?.policyState.phase ?? .miniActive }
+        let phase = policyState.phase
+        DispatchQueue.main.async { [weak self] in self?.failoverPhase = phase }
     }
 
     private func updateCandidateState(ssid: String, state: NetworkCandidateState, current: Bool) {

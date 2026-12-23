@@ -36,6 +36,18 @@ final class NetworkStaticLinkTests: XCTestCase {
         ))
     }
 
+    func testBoundAccessAloneCannotQualifyInactiveMiniForAutomaticReturn() throws {
+        let runner = SnapshotCommandRunner(
+            bridgeOutput: Self.bridge(address: "192.168.2.2", active: true),
+            router: "192.168.2.1", defaultRouteInterface: "en0"
+        )
+        let provider = LiveNetworkModeSystemProvider(commandRunner: runner)
+        let raw = try provider.readSnapshot()
+        XCTAssertEqual(raw.gatewayState, .ready)
+        XCTAssertEqual(raw.effectiveMode, .localWiFi)
+        XCTAssertEqual(try provider.qualifySnapshot(raw).gatewayState, .remoteStatusUnavailable)
+    }
+
     func testLiveSnapshotSeparatesManagementAliasFromAppleDHCPGateway() throws {
         let runner = SnapshotCommandRunner(
             bridgeOutput: Self.bridge(address: "192.168.2.2", active: true),
@@ -828,3 +840,19 @@ private extension NetworkModeCommandResult {
         .init(exitCode: 1, standardOutput: "", standardError: message)
     }
 }
+
+#if !APP_STORE
+extension NetworkStaticLinkTests {
+    func testConfirmedForwardingLossWinsOverASuccessfulURL() throws {
+        for phase in ["sharingRecovering", "sharingManualPending"] {
+            let json = Self.helperJSON(guardianState: phase)
+                .replacingOccurrences(of: #""forwardingEnabled":true"#, with: #""forwardingEnabled":false"#)
+            let runner = SnapshotCommandRunner(bridgeOutput: Self.bridge(address: "192.168.3.2", active: true),
+                router: "192.168.3.1", remoteHelperJSON: json, serviceAddress: "192.168.3.2")
+            let snapshot = try LiveNetworkModeSystemProvider(commandRunner: runner).readSnapshot()
+            XCTAssertEqual(snapshot.gatewayState.rawValue, phase)
+            XCTAssertFalse(runner.invocations.contains { $0.executable == "/usr/bin/curl" })
+        }
+    }
+}
+#endif
