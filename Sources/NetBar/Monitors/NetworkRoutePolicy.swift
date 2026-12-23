@@ -59,7 +59,54 @@ struct RouteSafetyHelperStatus: Codable, Equatable {
     }
 }
 
+/// Whether NetBar can change routes. This is independent of current Internet reachability.
+enum RouteSafetyHealth: String, Equatable {
+    case checking, ready, missing, denied, incompatible, unavailable, pending
+
+    var message: String? {
+        switch self {
+        case .ready, .checking: return nil
+        case .missing: return "本机缺少切换组件，断网时无法自动切换出口。"
+        case .denied: return "本机切换组件未获授权。请重新安装并在本机完成授权。"
+        case .incompatible: return "本机切换组件版本不兼容。请更新组件。"
+        case .unavailable: return "暂时无法读取本机切换组件，稍后自动复检。"
+        case .pending: return "正在核对上次未完成的网络操作，暂不切换。"
+        }
+    }
+
+    var offersInstaller: Bool { self == .missing || self == .denied || self == .incompatible }
+}
+
+struct RouteSafetyInspection {
+    let status: RouteSafetyHelperStatus?
+    let health: RouteSafetyHealth
+
+    init(_ status: RouteSafetyHelperStatus?, failure: RouteSafetyHealth = .unavailable) {
+        self.status = status
+        if let status {
+            health = status.pendingTransaction ? .pending : .ready
+        } else {
+            health = failure
+        }
+    }
+
+    static func decode(_ result: NetworkModeCommandResult) -> Self {
+        guard result.succeeded else {
+            let text = result.standardError.lowercased()
+            let denied = ["a password is required", "not allowed", "permission denied", "需要密码", "权限不足"]
+                .contains { text.contains($0) }
+            return Self(nil, failure: denied ? .denied : .unavailable)
+        }
+        struct Version: Decodable { let protocolVersion: Int }
+        let data = Data(result.standardOutput.utf8)
+        guard let version = try? JSONDecoder().decode(Version.self, from: data) else { return Self(nil) }
+        guard version.protocolVersion == 5 else { return Self(nil, failure: .incompatible) }
+        return Self(try? JSONDecoder().decode(RouteSafetyHelperStatus.self, from: data))
+    }
+}
+
 protocol RouteSafetyControlling {
+    func inspect() -> RouteSafetyInspection
     func status() -> RouteSafetyHelperStatus?
     func apply(_ mode: NetworkRouteMode) -> NetworkModeCommandResult
     func repairWiFiDNS() -> NetworkModeCommandResult
@@ -71,6 +118,8 @@ protocol RouteSafetyControlling {
 }
 
 extension RouteSafetyControlling {
+    func inspect() -> RouteSafetyInspection { RouteSafetyInspection(status()) }
+
     func removeLegacyMiniDNS() -> NetworkModeCommandResult {
         .init(exitCode: 1, standardOutput: "", standardError: "旧 Mini DNS 清理不可用")
     }
@@ -119,15 +168,13 @@ final class LiveRouteSafetyController: RouteSafetyControlling {
         self.bundle = bundle
     }
 
-    func status() -> RouteSafetyHelperStatus? {
-        let result = runHelper("status")
-        guard result.succeeded,
-              let data = result.standardOutput.data(using: .utf8),
-              let status = try? JSONDecoder().decode(RouteSafetyHelperStatus.self, from: data),
-              status.protocolVersion == 5 else {
-            return nil
-        }
-        return status
+    func status() -> RouteSafetyHelperStatus? { inspect().status }
+
+    func inspect() -> RouteSafetyInspection {
+        let files = FileManager.default
+        guard files.fileExists(atPath: Self.helperPath) else { return .init(nil, failure: .missing) }
+        guard files.isExecutableFile(atPath: Self.helperPath) else { return .init(nil, failure: .denied) }
+        return .decode(runHelper("status"))
     }
 
     func apply(_ mode: NetworkRouteMode) -> NetworkModeCommandResult {

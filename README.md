@@ -129,7 +129,7 @@ NetBar/
 Direct Full 使用固定高度菜单弹窗。顶部状态条持续显示在线状态、已验证物理出口、当前 Clash 模式和 DNS；底部四个顶层 Tab 不再嵌套：
 
 - **出口**：Mac mini/Wi-Fi 偏好、雷雳链路、Apple 共享出口、端到端验证、候选和高级诊断。
-- **Clash**：用户手动选择系统代理或 TUN 全局，并查看持久配置、Runtime 和应用兼容性诊断。
+- **Clash**：查看 Clash 原生配置、节点选择与运行事实，按需验证网络路径。
 - **应用**：总上下行速度、实时活跃应用和累计流量排行。
 - **监控**：公网出口 IP、Wi-Fi/局域网/DNS 事实、公司 VPN 只读诊断及 VPS 流量。
 
@@ -137,7 +137,9 @@ Direct Full 使用固定高度菜单弹窗。顶部状态条持续显示在线�
 
 `出口` Tab 提供：
 
-- **Mac mini 优先**：Mini 健康时使用 Mini；雷雳断开、固定地址丢失或 Peer 不可达时立即回退到已验证 Wi-Fi，不离线等待。绑定 `bridge0` 的出口连续稳定 30 秒且 Mini Guardian 报告正常后自动切回。
+- **Mac mini 优先**时，自动切换能力和上网状态分开显示。本机组件缺失、权限不足或版本过旧时，菜单栏图标会变为警告盾牌。打开「出口」按提示修复。读取超时会自动复检，未完成的事务先核对再继续。组件不可用时不会反复尝试关联不同的 Wi-Fi。
+- **共享停止转发**时，若实时 Helper 和新鲜 Guardian 同时确认，MacBook 立即尝试用允许的 Wi-Fi 保持上网。普通网页成功不能掩盖已确认的故障。Wi-Fi 接管后主状态显示实际出口，Mini 的原因和处理建议单列。没有可用的 Wi-Fi 时，仍需恢复 Mini 的共享。
+- **共享恢复**后，至少等待 30 秒并取得至少三轮一致证据，切换前复核 Guardian，切换后核对实际出口和网络访问。中断后重新累计。验证失败会尝试回滚，回滚无法确认时提示在本机核对网络。详见[四个使用场景及验收](docs/2026-12-23-mini-failover.md)。
 - **Wi-Fi 优先**：持久把 Wi-Fi 排在雷雳网桥之前；雷雳仍可访问 Mac mini，但 NetBar 不主动切回 Mini。
 - **Wi-Fi 候选**：只自动尝试“附近可见、macOS 已保存、用户手动置顶”三者的交集；当前健康候选会保留，不为了排名主动换网。NetBar 不读取钥匙串或 Wi-Fi 密码。
 - **初始化/修复链路**：在 Mac mini 与本机的 `bridge0` 上分别保留 `10.254.254.1/30`、`10.254.254.2/30` 管理别名；雷雳网络服务本身使用 DHCP，数据地址、网关、DNS proxy 与 NAT 由 Apple Internet Sharing 动态管理。
@@ -150,9 +152,9 @@ Direct Full 使用固定高度菜单弹窗。顶部状态条持续显示在线�
 
 Mac mini 的唯一上游是内置以太网 `en0`。`en0` 或 Internet Sharing 断开时，`10.254.254.1/.2` 管理链路仍用于 SSH、VNC、健康检查和恢复，MacBook 自动回退 Wi-Fi。Mini Guardian 不重写 `en0`、公司 DNS、NAT 或 DHCP，也不对 Apple 的 Internet Sharing 进程做任何干预；它只维护管理别名、观察 Apple 数据面并如实分层报告。共享总开关关闭时立刻进入 `manual_pending`；开关开着但共享未在服务（Apple DHCP 未启用、进程未运行、转发关闭或 `bridge0` 没有共享地址）时先报「正在恢复」，持续 90 秒仍未恢复才报 `manual_pending` 并点名卡住的事实，此时必须在“系统设置 → 通用 → 共享 → 互联网共享”中关闭并重新开启。
 
-Guardian 的 `ready` 必须同时满足 `en0` 载波、预期地址与路由、共享拓扑、共享意图、Apple DHCP、Network Sharing 进程、`net.inet.ip.forwarding=1`、`bridge0` 共享地址、管理别名，以及 Mini 自身绑定 `en0` 的 HTTPS 探测；探测失败单独显示为“Mac mini 上游不可达”，不会被当成共享故障，也不会进入需人工窗口。Helper 与 Guardian 对同一事实不一致，或 Guardian 的结论与 Helper 的实时事实矛盾时显示“共享状态证据冲突”；Guardian 状态超过 45 秒未更新时显示“Guardian 状态过期”，两者都不能触发自动切回。热点 AP 与客户端只作独立展示，不进入雷雳出口的就绪定义。曾经的“终止旧实例并重新拉起原生服务”路径已于 2026-09-22 移除：实机两次证明它无法恢复共享，只会让 Apple 关闭 DHCP 后停在需人工状态；公司 VPN 关闭 forwarding 时 Guardian 只报告，MacBook 保持 Wi-Fi，不与 VPN 争夺。`forwarding=1` 只是必要条件，绿色仍要求 MacBook 下游和切换后系统/Clash 数据面共同验证。
+Guardian 的 `ready` 必须同时满足 `en0` 载波、预期地址与路由、共享拓扑、共享意图、Apple DHCP、Network Sharing 进程、`net.inet.ip.forwarding=1`、`bridge0` 共享地址、管理别名，以及 Mini 自身绑定 `en0` 的 HTTPS 探测；探测失败单独显示为“Mac mini 上游不可达”，不会被当成共享故障，也不会进入需人工窗口。Helper 与 Guardian 对同一事实不一致，或 Guardian 的结论与 Helper 的实时事实矛盾时显示“共享状态证据冲突”；Guardian 状态超过 45 秒未更新时显示“Guardian 状态过期”，两者都不能触发自动切回。热点 AP 与客户端只作独立展示，不进入雷雳出口的就绪定义。曾经的“终止旧实例并重新拉起原生服务”路径已于 2026-09-22 移除：实机两次证明它无法恢复共享，只会让 Apple 关闭 DHCP 后停在需人工状态；公司 VPN 切换期间遇到 forwarding 关闭时 Guardian 只报告，MacBook 保持 Wi-Fi，不与 VPN 争夺。`forwarding=1` 只是必要条件，绿色仍要求 MacBook 下游和切换后系统/Clash 数据面共同验证。
 
-MacBook 没有 DHCP 租约时直接转述 Mini 的结论（需人工、载波断开、正在恢复等），只有 Mini 正常或没有结论时才显示“雷雳共享地址正在获取”；`networksetup` 输出的 `(null)` 在两端都视为空值。Guardian 每 15 秒刷新事实，恢复窗口内的评估间隔不超过 15 秒，MacBook 因此始终能拿到新鲜结论。
+MacBook 没有 DHCP 租约时直接转述 Mini 的结论（需人工、载波断开、正在恢复等），只有 Mini 正常或没有结论时才显示“雷雳共享地址正在获取”；`networksetup` 输出的 `(null)` 在两端都视为空值。Guardian 每 15 秒刷新事实，恢复窗口内的评估间隔不超过 15 秒，MacBook 会独立核对时间戳。
 
 状态分别展示固定管理链路、雷雳共享出口、热点 AP 与客户端证据。绿色出口要求管理 Peer、Apple DHCP 地址/动态网关、实际物理默认路由和绑定 `bridge0` 的 HTTPS 连续稳定 30 秒；旧租约、进程 running 或 `forwarding=1` 都不能单独判定就绪。未观测到真实热点客户端时只显示“热点已配置，客户端出口未验证”。
 
@@ -168,16 +170,9 @@ DNS 是端到端互联网证明的一部分，但不是固定雷雳管理链路�
 
 “应用诊断”分别显示系统 HTTPS、显式 Clash、代理不感知/TUN 和 ZCode 后台链路。ZCode 请求不包含 token、Cookie 或账号信息，匿名响应 2xx–4xx 即表示传输可达；ZCode 服务本身的故障不会触发 Mac mini/Wi-Fi 切换。
 
-### Clash 模式
+### Clash 诊断
 
-`Clash 模式` Tab 只接受用户点击，网络插拔和自动故障转移不会改变选择：
-
-- **系统代理**：关闭 TUN，保持 Clash 进程与指向当前 mixed-port 的系统代理在线；适合优先稳定性。
-- **TUN 全局**：开启 TUN；启用前必须验证 `ipv6=false` 以及 aTrust、LAN、Tailscale、WireGuard 排除基线。
-
-Direct Full 新安装推荐 `TUN 全局`，以覆盖不遵循系统代理的 ZCode/CLI 后台程序；已有安装保留用户当前选择，网络插拔和自动故障转移绝不静默迁移模式。
-
-切换是用户级事务，不需要管理员密码：NetBar 备份 `verge.yaml` 并校验 SHA-256，只修改唯一顶层 `enable_tun_mode`，再通过 Mihomo Unix Socket 更新 runtime。持久值、runtime、系统代理、显式代理 HTTPS 或系统 HTTPS 任一验证失败都会恢复文件和原 runtime，不会重启 Clash。除这个标量外，所有 Clash 共存字段继续由 `dual-vpn-config` 独占治理。
+Clash 配置和模式由原生客户端管理。NetBar 分开核对已登记配置、实际生效的规则和节点、DNS 及 TUN，再按需验证访问结果。统一出口支持直接节点、登记的自动组和原配置中的手动分组。成员顺序、内部测速层级或规则变化会触发不一致提示。分组一致仅代表登记匹配，网络仍需单独验证。
 
 查看 MacBook 侧状态转换：
 
@@ -186,7 +181,7 @@ log show --last 1h --style compact --predicate 'subsystem == "com.zjah.NetBar" A
 tail -n 100 ~/Library/Logs/NetBar/network-events.jsonl
 ```
 
-JSONL 只记录状态转换和修复动作，候选以 SHA-256 短标识保存，不写 SSID、BSSID、密码或代理凭据；日志上限 2 MB，并清理 7 天前的记录。
+JSONL 记录采样阶段、状态转换和修复动作。相同事件默认在五分钟内去重，记录条数不能直接当作尝试次数。本机切换组件的每次状态变化单独记录。候选以 SHA-256 短标识保存，不写 SSID、BSSID、密码或代理凭据；日志上限 2 MB，并清理 7 天前的记录。
 
 查看 Mini Guardian 状态与日志：
 
@@ -203,11 +198,9 @@ log show --last 1h --style compact --predicate 'subsystem == "com.zjah.NetBarMin
 ./scripts/network-readiness-diagnostics.sh network-trace-replay
 ```
 
-它们分别验证远端 Helper/Guardian/`launchctl`/`sysctl` 一致性、完整 Mini 下游路径，以及脱敏故障轨迹能否收敛而不重复报告或刷回退日志。
+前两项使用 v5 配置中的管理地址和 SSH 主机别名。第一项对照 Helper、Guardian、系统共享进程和内核转发，事实一致时仍可能处于故障中。第二项还检查路由组件、本机 DHCP 租约、Mini 实际共享网关和绑定雷雳的 HTTPS。第三项用隔离测试重放转发中断、组件缺失、证据过期和频繁网络变化。
 
-Direct Full 当前同时运行只读 `NetworkPolicyMachine` 影子协调器。SCDynamicStore 与 CoreWLAN 的连续事件先合并 250 ms，再形成一个 generation；Mini Guardian 等远端证据发生实质变化也会形成新 generation。影子协调器只把 `network_policy_shadow_observation`、`network_policy_shadow_generation` 和 `network_policy_shadow_proposal` 写入上述 JSONL，不执行 proposal。必须完成覆盖插拔、睡眠、Mini VPN、Wi-Fi 变化和两种 Clash 模式的 24 小时审阅后，才允许它接管真实路由。
-
-自动网络策略不关闭或重启 Clash、aTrust、Tailscale、Amnezia 等 VPN，也不修改 Clash 模式。只有用户在 `Clash 模式` Tab 点击时才执行上述窄事务。VPN 开启时公网 IP 仍可能显示 VPN 出口；卡片展示的是 VPN 下层的物理出口。系统设置即使仍显示黄色“未知状态”，也不影响 NetBar 根据载波、IP、网关、绑定 TCP/TLS 和默认路由给出的实测结果。
+自动网络策略由 NetworkModeController 执行。插拔或故障转移时 NetBar 不修改 Clash 模式，也不关闭或重启公司 VPN。VPN 开启时公网 IP 仍可能显示 VPN 出口，卡片展示其下层的物理出口。
 
 App Store Lite 受沙盒限制，不包含网络模式切换、SSH 写入、初始化按钮、Mini Helper 或 Clash 模式写入能力。
 

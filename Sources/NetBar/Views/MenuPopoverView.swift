@@ -104,7 +104,6 @@ struct MenuPopoverView: View {
             preloadVisibleIcons()
             if DistributionFlavor.current.supportsNetworkModeSwitch {
                 networkModeController.beginObserving()
-                networkModeController.refresh()
             }
             if DistributionFlavor.current.supportsClashDiagnostics {
                 clashNetworkModeController.refresh()
@@ -258,7 +257,9 @@ struct MenuPopoverView: View {
         switch section {
         case .monitoring: return egressIPMonitor.errorMessage != nil || vpsTrafficMonitor.vpsList.contains { $0.error != nil }
         case .clash: return experience.probeState == .failed || clashNetworkModeController.snapshot.reason != nil
-        case .outlet: return networkModeController.requiresManualRecovery || networkModeController.errorMessage != nil
+        case .outlet:
+            return networkModeController.requiresManualRecovery || networkModeController.errorMessage != nil ||
+                networkModeController.routeSafetyHealth.message != nil || networkModeController.sharingAdvice != nil
         case .applications: return false
         }
     }

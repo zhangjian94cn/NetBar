@@ -508,7 +508,7 @@ final class NetworkRoutePolicyTests: XCTestCase {
         XCTAssertEqual(provider.helperReadCount, 0)
     }
 
-    func testHealthyMiniRouteDoesNotReadRemoteHelper() {
+    func testHealthyMiniDoesNotRequestASecondHelperReadAfterQualification() {
         let provider = SequencedPolicyProvider(snapshots: [
             policySnapshot(interface: "bridge0", gateway: .ready)
         ])
@@ -2037,6 +2037,12 @@ private final class RecordingRouteSafetyController: RouteSafetyControlling {
     private var commits = 0
     private var rollbacks = 0
     private let pendingTarget: String?
+    var failure: RouteSafetyHealth?
+    var rollbackFails = false
+    func inspect() -> RouteSafetyInspection {
+        if let failure { return RouteSafetyInspection(nil, failure: failure) }
+        return RouteSafetyInspection(status())
+    }
 
     init(pendingTarget: String? = nil) {
         self.pendingTarget = pendingTarget
@@ -2090,7 +2096,7 @@ private final class RecordingRouteSafetyController: RouteSafetyControlling {
         lock.lock()
         rollbacks += 1
         lock.unlock()
-        return .init(exitCode: 0, standardOutput: "", standardError: "")
+        return .init(exitCode: rollbackFails ? 1 : 0, standardOutput: "", standardError: "")
     }
 
     func openInstaller() -> NetworkModeCommandResult {
@@ -2153,3 +2159,124 @@ private final class DNSRouteSafetyController: RouteSafetyControlling {
         return body()
     }
 }
+
+#if !APP_STORE
+extension NetworkRoutePolicyTests {
+    func testConfirmedForwardingLossRescuesBothGuardianStages() {
+        let now = Date()
+        for stage in [MacMiniGatewayState.sharingRecovering, .sharingManualPending] {
+            var down = policySnapshot(interface: "bridge0", gateway: stage)
+            down.miniEvidence = helperStatus(guardianState: stage, forwardingEnabled: false, observedAt: now)
+            let provider = SequencedPolicyProvider(snapshots: [
+                down, down, policySnapshot(interface: "en0", gateway: stage)
+            ])
+            let safety = RecordingRouteSafetyController()
+            let controller = NetworkModeController(provider: provider, routeSafetyController: safety,
+                wifiCandidateController: PolicyWiFiCandidateController(),
+                connectivityProber: PolicyConnectivityProber { interface in
+                    XCTAssertEqual(interface, "en0", "A confirmed loss needs no further Mini probe")
+                    return Self.probe(interface: interface, ready: true)
+                }, mihomoRecovery: PolicyMihomoRecovery(), eventLogger: PolicyEventLogger(),
+                userDefaults: isolatedDefaults(), sleeper: { _ in })
+            controller.runPolicyCheckNow()
+            XCTAssertTrue(waitUntil { safety.commitCount == 1 && controller.snapshot?.effectiveMode == .localWiFi })
+            XCTAssertEqual(safety.appliedModes, [.localWiFi])
+            XCTAssertEqual(safety.rollbackCount, 0)
+            XCTAssertEqual(controller.sharingAdvice?.contains("系统设置"), stage == .sharingManualPending)
+        }
+    }
+
+    func testConfirmedForwardingLossRejectsStaleAndInconsistentEvidence() {
+        let now = Date()
+        let lost = helperStatus(guardianState: .sharingRecovering, forwardingEnabled: false, observedAt: now)
+        XCTAssertTrue(lost.confirmedForwardingLoss(at: now))
+        XCTAssertFalse(lost.confirmedForwardingLoss(at: now.addingTimeInterval(46)))
+        XCTAssertFalse(lost.confirmedForwardingLoss(at: now.addingTimeInterval(-10)))
+        XCTAssertFalse(helperStatus(guardianState: nil, forwardingEnabled: false, observedAt: now).confirmedForwardingLoss(at: now))
+        XCTAssertFalse(helperStatus(guardianState: .sharingRecovering, forwardingEnabled: false,
+            guardianSharingRunning: false, observedAt: now).confirmedForwardingLoss(at: now))
+    }
+
+    func testManualSwitchStopsWhenRollbackIsUnconfirmed() {
+        let provider = SequencedPolicyProvider(snapshots: [policySnapshot(interface: "en0", gateway: .carrierDown)])
+        let safety = RecordingRouteSafetyController()
+        safety.rollbackFails = true
+        let controller = NetworkModeController(provider: provider, routeSafetyController: safety,
+            wifiCandidateController: PolicyWiFiCandidateController(), connectivityProber: PolicyConnectivityProber(),
+            mihomoRecovery: PolicyMihomoRecovery(), eventLogger: PolicyEventLogger(),
+            userDefaults: isolatedDefaults(), sleeper: { _ in })
+        controller.switchMode(to: .macMiniGateway)
+        XCTAssertTrue(waitUntil { !controller.isSwitching && controller.requiresManualRecovery })
+        XCTAssertEqual(safety.appliedModes, [.macMiniGateway])
+        XCTAssertEqual(safety.rollbackCount, 1)
+        XCTAssertEqual(safety.commitCount, 0)
+        XCTAssertTrue(controller.errorMessage?.contains("回滚") == true)
+    }
+
+    func testStaleGuardianInterruptsMiniReturnAndWiFiRemainsTheMeasuredOutlet() {
+        var clock = Date()
+        let ready = policySnapshot(interface: "en0", gateway: .ready)
+        var stale = ready
+        stale.miniEvidence = helperStatus(guardianState: .ready, observedAt: clock.addingTimeInterval(-60))
+        let provider = SequencedPolicyProvider(snapshots: [ready, ready, stale, ready])
+        let safety = RecordingRouteSafetyController()
+        let controller = NetworkModeController(provider: provider, routeSafetyController: safety,
+            wifiCandidateController: PolicyWiFiCandidateController(),
+            connectivityProber: PolicyConnectivityProber { interface in
+                XCTAssertEqual(interface, "en0")
+                return Self.probe(interface: interface, ready: true)
+            }, mihomoRecovery: PolicyMihomoRecovery(), eventLogger: PolicyEventLogger(),
+            userDefaults: isolatedDefaults(), now: { clock }, sleeper: { _ in })
+        for expected in [30, 25, nil, 30] as [Int?] {
+            controller.runPolicyCheckNow()
+            XCTAssertTrue(waitUntil { controller.stabilizationRemaining == expected })
+            clock = clock.addingTimeInterval(5)
+        }
+        XCTAssertTrue(safety.appliedModes.isEmpty)
+    }
+
+    func testProtectionCanFailAndRecoverWithWorkingMini() {
+        let provider = SequencedPolicyProvider(snapshots: [policySnapshot(interface: "bridge0", gateway: .ready)])
+        let safety = RecordingRouteSafetyController()
+        safety.failure = .missing
+        let controller = NetworkModeController(provider: provider, routeSafetyController: safety,
+            wifiCandidateController: PolicyWiFiCandidateController(), connectivityProber: PolicyConnectivityProber(),
+            mihomoRecovery: PolicyMihomoRecovery(), eventLogger: PolicyEventLogger(),
+            userDefaults: isolatedDefaults(), sleeper: { _ in })
+        controller.runPolicyCheckNow()
+        XCTAssertTrue(waitUntil { controller.routeSafetyHealth == .missing && controller.snapshot?.effectiveMode == .macMiniGateway })
+        XCTAssertNil(controller.errorMessage)
+        safety.failure = nil
+        controller.runPolicyCheckNow()
+        XCTAssertTrue(waitUntil { controller.routeSafetyHealth == .ready })
+        XCTAssertTrue(safety.appliedModes.isEmpty)
+    }
+
+    func testProtectionDistinguishesAuthorizationVersionAndTransientFailure() {
+        func decode(_ code: Int32, _ out: String = "", _ err: String = "") -> RouteSafetyHealth {
+            RouteSafetyInspection.decode(.init(exitCode: code, standardOutput: out, standardError: err)).health
+        }
+        XCTAssertEqual(decode(1, "", "sudo: a password is required"), .denied)
+        XCTAssertEqual(decode(124, "", "timed out"), .unavailable)
+        XCTAssertEqual(decode(0, #"{"protocolVersion":4}"#), .incompatible)
+        XCTAssertEqual(decode(0, #"{"protocolVersion":5}"#), .unavailable)
+        XCTAssertEqual(decode(0, "{"), .unavailable)
+        XCTAssertFalse(RouteSafetyHealth.unavailable.offersInstaller)
+        XCTAssertTrue(RouteSafetyHealth.denied.offersInstaller)
+        XCTAssertEqual(RecordingRouteSafetyController(pendingTarget: "mini").inspect().health, .pending)
+    }
+
+    func testBlockedHelperDoesNotTryEveryWiFiOrBlameTheList() {
+        let provider = SequencedPolicyProvider(snapshots: [policySnapshot(interface: "bridge0", gateway: .carrierDown)])
+        let wifi = SequencedWiFiCandidateController(names: ["One", "Two"], results: [.connected, .connected])
+        let controller = NetworkModeController(provider: provider, routeSafetyController: PolicyRouteSafetyController(),
+            wifiCandidateController: wifi, connectivityProber: PolicyConnectivityProber { Self.probe(interface: $0, ready: $0 == "en0") },
+            mihomoRecovery: PolicyMihomoRecovery(), eventLogger: PolicyEventLogger(), userDefaults: isolatedDefaults(), sleeper: { _ in })
+        controller.runPolicyCheckNow()
+        XCTAssertTrue(waitUntil { controller.errorMessage != nil })
+        XCTAssertTrue(wifi.associationAttempts.isEmpty)
+        XCTAssertTrue(controller.errorMessage?.contains("组件") == true)
+        XCTAssertFalse(controller.errorMessage?.contains("白名单") == true)
+    }
+}
+#endif

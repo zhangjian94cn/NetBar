@@ -18,6 +18,16 @@ enum ClashNetworkMode: String, Codable, CaseIterable {
 }
 
 struct ClashModeManifest: Decodable {
+    struct AutoGroup: Decodable, Equatable {
+        let name: String
+        let type: String
+        let membersSHA256: String
+        var isInternal: Bool? = nil
+        enum CodingKeys: String, CodingKey {
+            case name, type, membersSHA256
+            case isInternal = "internal"
+        }
+    }
     struct Entry: Decodable, Equatable {
         let id: String
         let profileUID: String
@@ -35,6 +45,7 @@ struct ClashModeManifest: Decodable {
         var expectedTunCaptureKeys: [String]? = nil
         var expectedTunCaptureSHA256: String? = nil
         var expectedUnifiedMembersSHA256: String? = nil
+        var expectedAutoGroups: [AutoGroup]? = nil
     }
     let activationOwner: String?
     let networkSettingsOwner: String?
@@ -42,6 +53,11 @@ struct ClashModeManifest: Decodable {
     let schemaVersion: Int
     let configRoot: String
     let modes: [Entry]
+    // Derived solely from the digest-checked unified source profile.
+    var verifiedSelectors: [String: String] = [:]
+    enum CodingKeys: String, CodingKey {
+        case activationOwner, networkSettingsOwner, ipv6Policy, schemaVersion, configRoot, modes
+    }
 
     func entry(for mode: ClashNetworkMode) throws -> Entry {
         guard schemaVersion == 2, activationOwner == "clash-native", networkSettingsOwner == "clash-native", ipv6Policy == "capture-and-reject-public", modes.count == 2,
@@ -106,7 +122,11 @@ struct ClashModeRuntime: Equatable {
         var seen = Set<String>()
         for _ in 0..<20 {
             guard seen.insert(cursor).inserted else { return nil }
-            if let next = selectors[cursor] { cursor = next; continue }
+            if let next = selectors[cursor] {
+                guard members[cursor]?.contains(next) == true else { return nil }
+                cursor = next
+                continue
+            }
             guard let type = proxyTypes[cursor], !["Direct", "Reject", "Pass", "Compatible"].contains(type),
                   members[cursor] == nil else { return nil }
             return cursor
@@ -114,11 +134,47 @@ struct ClashModeRuntime: Equatable {
         return nil
     }
 
-    func isRealNodeSelector(_ group: String) -> Bool {
-        guard proxyTypes[group] == "Selector", let nodes = members[group], !nodes.isEmpty else { return false }
+    func isRealNodeSelector(
+        _ group: String,
+        registeredAutoGroups: [ClashModeManifest.AutoGroup] = [],
+        registeredSelectors: [String: String] = [:]
+    ) -> Bool {
+        func validMembers(_ name: String) -> [String]? {
+            guard let children = members[name], !children.isEmpty, Set(children).count == children.count,
+                  selectors[name].map(children.contains) != false else { return nil }
+            return children
+        }
+        func isNode(_ node: String) -> Bool {
+            guard let type = proxyTypes[node], members[node] == nil, selectors[node] == nil else { return false }
+            return !["Direct", "Reject", "RejectDrop", "Pass", "Compatible", "Selector", "URLTest", "Fallback", "LoadBalance"].contains(type)
+        }
+        guard proxyTypes[group] == "Selector", let nodes = validMembers(group),
+              Set(registeredAutoGroups.map(\.name)).count == registeredAutoGroups.count else { return false }
+        let registered = Dictionary(uniqueKeysWithValues: registeredAutoGroups.map { ($0.name, $0) })
+        // Validate every tier, including inactive spares. Fallback may contain only
+        // registered internal URL tests, never arbitrary nested selectors.
+        for entry in registeredAutoGroups {
+            let hidden = entry.isInternal == true
+            guard hidden != nodes.contains(entry.name), proxyTypes[entry.name] == entry.type,
+                  let children = validMembers(entry.name), membersSHA256(entry.name) == entry.membersSHA256
+            else { return false }
+            switch entry.type {
+            case "URLTest":
+                guard (hidden || children.count >= 2), children.allSatisfy(isNode) else { return false }
+            case "Fallback":
+                guard children.allSatisfy({ registered[$0]?.type == "URLTest" && registered[$0]?.isInternal == true })
+                else { return false }
+            default: return false
+            }
+        }
         return nodes.allSatisfy { node in
-            guard let type = proxyTypes[node], members[node] == nil else { return false }
-            return !["Direct", "Reject", "Pass", "Compatible", "Selector", "URLTest", "Fallback", "LoadBalance"].contains(type)
+            if registered[node] != nil { return true }
+            if let digest = registeredSelectors[node] {
+                guard proxyTypes[node] == "Selector", membersSHA256(node) == digest,
+                      let children = validMembers(node) else { return false }
+                return children.allSatisfy(isNode)
+            }
+            return isNode(node)
         }
     }
 
@@ -195,7 +251,8 @@ struct ClashModeObserver {
                     runtime.markers.contains(entry.ruleMarker) && runtime.rulesSHA256 == entry.expectedRulesSHA256 &&
                     runtime.dnsSHA256 == entry.expectedDNSSHA256 && runtime.ipv6Enabled == true &&
                     runtime.tunPolicy == entry.expectedTunPolicy && runtime.tunCaptureSHA256 == entry.expectedTunCaptureSHA256 &&
-                    (mode != .unifiedEgress || (runtime.isRealNodeSelector(entry.targetGroup) && runtime.membersSHA256(entry.targetGroup) == entry.expectedUnifiedMembersSHA256))
+                    (mode != .unifiedEgress || (runtime.isRealNodeSelector(entry.targetGroup, registeredAutoGroups: entry.expectedAutoGroups ?? [],
+                        registeredSelectors: manifest.verifiedSelectors) && runtime.membersSHA256(entry.targetGroup) == entry.expectedUnifiedMembersSHA256))
                 if !result.configurationMatches { result.reason = "运行策略与登记不一致；请在 Clash 原生重新激活并检查共同设置。" }
                 if mode == .unifiedEgress {
                     do { try backend.assertCompanyVPNDisconnected() }
@@ -293,7 +350,7 @@ final class ClashNetworkModeController: ObservableObject {
                         self?.objectWillChange.send()
                     }
                     NetworkEventLogger.shared.record(event: "network_probe_finished",
-                        detail: evidence.blocked ? "条件不足" : (evidence.passed ? "DNS/HTTPS通过" : "DNS/HTTPS未通过"))
+                        detail: evidence.blocked ? "条件不足" : (evidence.passed ? "DNS/HTTPS通过" : "DNS/HTTPS未通过"), candidateSSID: nil)
                 }
             }
         }

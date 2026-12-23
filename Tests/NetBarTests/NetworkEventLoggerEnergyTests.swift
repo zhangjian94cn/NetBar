@@ -9,6 +9,19 @@ final class NetworkEventLoggerEnergyTests: XCTestCase {
         return directory.appendingPathComponent("events.jsonl")
     }
 
+    func testTestsCannotWriteLiveEventsAndRepeatedProtectionTransitionsAreRetained() throws {
+        XCTAssertFalse(NetworkEventLogger.shared is NetworkEventLogger)
+        let file = try fixture()
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let logger = NetworkEventLogger(fileURL: file)
+        for detail in ["ready->missing", "missing->ready", "ready->missing"] {
+            logger.record(event: "route_safety_changed", detail: detail)
+        }
+        logger.flush()
+        let text = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertEqual(text.split(separator: "\n").count, 3)
+    }
+
     func testLargeHistoryIsNotReparsedOrRewrittenOnEveryEvent() throws {
         let file = try fixture()
         defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }

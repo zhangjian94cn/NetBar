@@ -6,6 +6,9 @@ import Cocoa
 class StatusBarView: NSView {
     var uploadText: String = "0B/s"
     var downloadText: String = "0B/s"
+    var protectionWarning = false {
+        didSet { needsDisplay = true }
+    }
     var isPanelOpen: Bool = false {
         didSet {
             needsDisplay = true
@@ -14,7 +17,8 @@ class StatusBarView: NSView {
 
     // 动态计算图标（每次绘制时根据深浅色模式采用 headerTextColor）
     private var icon: NSImage? {
-        guard let img = NSImage(systemSymbolName: "network", accessibilityDescription: "NetBar") else {
+        let symbol = protectionWarning ? "exclamationmark.shield" : "network"
+        guard let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "NetBar") else {
             return nil
         }
         let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)

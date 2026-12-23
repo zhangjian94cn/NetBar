@@ -11,6 +11,80 @@ final class ClashNetworkModeTests: XCTestCase {
         XCTAssertEqual(snapshot.selectedNode, "Node A")
         XCTAssertEqual(backend.probeCount, 0)
     }
+    func testOnlyRegisteredAutomaticCompletePathGroupIsAccepted() {
+        func runtime(type: String = "URLTest", children: [String] = ["Node A", "Node B"], extraTypes: [String: String] = [:]) -> ClashModeRuntime {
+            ClashModeRuntime(profileUID: "unified", tunEnabled: true, systemProxyEnabled: true, runtimeRuleMode: true,
+                markers: [], selectors: ["Unified": "Auto", "Auto": "Node A"],
+                members: ["Unified": ["Auto", "Node A"], "Auto": children],
+                proxyTypes: ["Unified": "Selector", "Auto": type, "Node A": "Vless", "Node B": "Vless", "DIRECT": "Direct"].merging(extraTypes) { _, new in new },
+                hijacksUDPAndTCP: true, ipv6Enabled: true)
+        }
+        let good = runtime()
+        let registered = [ClashModeManifest.AutoGroup(name: "Auto", type: "URLTest", membersSHA256: good.membersSHA256("Auto")!)]
+        XCTAssertFalse(good.isRealNodeSelector("Unified"))
+        XCTAssertTrue(good.isRealNodeSelector("Unified", registeredAutoGroups: registered))
+        XCTAssertEqual(good.leaf(for: "Unified"), "Node A")
+        XCTAssertFalse(runtime(type: "Fallback").isRealNodeSelector("Unified", registeredAutoGroups: registered))
+        XCTAssertFalse(runtime(children: ["Node A", "DIRECT"]).isRealNodeSelector("Unified", registeredAutoGroups: registered))
+        XCTAssertFalse(runtime(children: ["Node B", "Node A"]).isRealNodeSelector("Unified", registeredAutoGroups: registered))
+        XCTAssertFalse(runtime(extraTypes: ["Node B": "URLTest"]).isRealNodeSelector("Unified", registeredAutoGroups: registered))
+        XCTAssertFalse(good.isRealNodeSelector("Unified", registeredAutoGroups: registered + registered))
+    }
+    func testOnlyMatchingRegisteredTiersAndVerifiedManualSelectorsAreAccepted() throws {
+        func sample(leaf: String = "Node", selection: String = "Pool") -> ClashModeRuntime {
+            ClashModeRuntime(profileUID: "unified", tunEnabled: true, systemProxyEnabled: true, runtimeRuleMode: true,
+                markers: [], selectors: ["Unified": selection, "Pool": "Fast", "Fast": leaf, "Manual": "Node"],
+                members: ["Unified": ["Pool", "Manual"], "Pool": ["Fast"], "Fast": [leaf], "Manual": ["Node"]],
+                proxyTypes: ["Unified": "Selector", "Pool": "Fallback", "Fast": "URLTest",
+                             "Manual": "Selector", "Node": "Vless", "DIRECT": "Direct"],
+                hijacksUDPAndTCP: true, ipv6Enabled: true)
+        }
+        let runtime = sample()
+        let pool = ClashModeManifest.AutoGroup(name: "Pool", type: "Fallback",
+            membersSHA256: try XCTUnwrap(runtime.membersSHA256("Pool")))
+        func tier(_ r: ClashModeRuntime) throws -> ClashModeManifest.AutoGroup {
+            .init(name: "Fast", type: "URLTest", membersSHA256: try XCTUnwrap(r.membersSHA256("Fast")), isInternal: true)
+        }
+        let groups = [pool, try tier(runtime)]
+        let nav = ["Manual": try XCTUnwrap(runtime.membersSHA256("Manual"))]
+        XCTAssertTrue(runtime.isRealNodeSelector("Unified", registeredAutoGroups: groups, registeredSelectors: nav))
+        XCTAssertEqual(runtime.leaf(for: "Unified"), "Node")
+        XCTAssertFalse(runtime.isRealNodeSelector("Unified", registeredAutoGroups: groups))
+        XCTAssertFalse(runtime.isRealNodeSelector("Unified", registeredAutoGroups: [pool], registeredSelectors: nav))
+        XCTAssertFalse(runtime.isRealNodeSelector("Unified", registeredAutoGroups: groups, registeredSelectors: ["Manual": "changed"]))
+        let direct = sample(leaf: "DIRECT")
+        XCTAssertFalse(try direct.isRealNodeSelector("Unified", registeredAutoGroups: [pool, tier(direct)], registeredSelectors: nav))
+        let escaped = sample(selection: "Node")
+        XCTAssertNil(escaped.leaf(for: "Unified"))
+        XCTAssertFalse(escaped.isRealNodeSelector("Unified", registeredAutoGroups: groups, registeredSelectors: nav))
+    }
+
+    func testLogicalRulesMatchOnlyKnownThreeTermConjunctions() {
+        let source = "((IP-CIDR,192.0.2.1/32),(NETWORK,TCP),(DST-PORT,443))"
+        let expanded = "((IPCIDR,192.0.2.1/32) && (Network,tcp) && (DstPort,443))"
+        let canonical = #"[["IPCIDR","192.0.2.1/32"],["NETWORK","TCP"],["DSTPORT","443"]]"#
+        for payload in [source, expanded] {
+            XCTAssertEqual(LiveClashNetworkModeBackend.normalizedPayload(payload, type: "AND"), canonical)
+        }
+        for change in [(" && ", " || "), ("/32", "/24"), ("tcp", "udp"), ("443", "80")] {
+            let changed = expanded.replacingOccurrences(of: change.0, with: change.1)
+            XCTAssertNotEqual(LiveClashNetworkModeBackend.normalizedPayload(changed, type: "AND"), canonical)
+        }
+        XCTAssertEqual(LiveClashNetworkModeBackend.normalizedPayload(source, type: "OR"), source)
+    }
+
+    func testGeneratedYAMLTimestampDoesNotHideDNSAndTunPolicy() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("clash-verge.yaml")
+        try "updated: 2026-11-01T04:04:52Z\ndns: {enable: true}\ntun: {auto-route: true}\n".write(to: file, atomically: true, encoding: .utf8)
+        let result = try LiveClashNetworkModeBackend().runtimeGeneratedPolicy(root: root.path)
+        XCTAssertEqual(result.tun["auto-route"] as? Bool, true)
+        XCTAssertEqual(result.dnsSHA256.count, 64)
+        try "bad: !ruby/object:Object {}\ndns: {}\ntun: {}\n".write(to: file, atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try LiveClashNetworkModeBackend().runtimeGeneratedPolicy(root: root.path))
+    }
     func testProbeIsBoundToCurrentNetworkAndExpires() {
         let backend = ObservationBackend(); let observer = ClashModeObserver(backend: backend)
         let snapshot = observer.observe(); let date = Date()

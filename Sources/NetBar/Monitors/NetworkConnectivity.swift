@@ -991,7 +991,17 @@ protocol NetworkEventLogging {
 }
 
 final class NetworkEventLogger: NetworkEventLogging {
-    static let shared = NetworkEventLogger()
+    // Injected test loggers still exercise rotation and persistence in their own directories.
+    static let shared: NetworkEventLogging = {
+        if NSClassFromString("XCTestCase") != nil || MonitorCoordinator.isVisualCaptureRun {
+            return DiscardedEvents()
+        }
+        return NetworkEventLogger()
+    }()
+
+    private struct DiscardedEvents: NetworkEventLogging {
+        func record(event: String, detail: String, candidateSSID: String?) {}
+    }
     private let queue = DispatchQueue(label: "com.zjah.NetBar.network-event-log", qos: .utility)
     private let fileURL: URL
     private let maxBytes: Int
@@ -1016,7 +1026,7 @@ final class NetworkEventLogger: NetworkEventLogging {
             let safeDetail = candidateSSID.map { detail.replacingOccurrences(of: $0, with: "<candidate>") } ?? detail
             let now = self.now()
             let fingerprint = [event, safeDetail, candidateID ?? "-"].joined(separator: "\u{1f}")
-            if let last = self.lastRecordedByFingerprint[fingerprint],
+            if event != "route_safety_changed", let last = self.lastRecordedByFingerprint[fingerprint],
                now.timeIntervalSince(last) < self.duplicateSuppressionWindow { return }
             let payload: [String: String] = [
                 "timestamp": self.formatter.string(from: now),
