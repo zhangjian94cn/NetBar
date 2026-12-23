@@ -9,6 +9,7 @@ let package = Package(
     products: [
         .executable(name: "NetBar", targets: ["NetBar"]),
         .executable(name: "NetBarMiniNetworkGuardian", targets: ["NetBarMiniNetworkGuardian"]),
+        .executable(name: "NetBarMiniPostVPN", targets: ["NetBarMiniPostVPN"]),
     ],
     targets: [
         .target(name: "NetworkExecution", path: "Sources/NetworkExecution"),
@@ -27,6 +28,7 @@ let package = Package(
                 .unsafeFlags(["-framework", "CoreLocation"]),
             ]
         ),
+        .executableTarget(name: "NetBarMiniPostVPN", dependencies: ["NetworkExecution"]),
         .executableTarget(
             name: "NetBarMiniNetworkGuardian",
             dependencies: ["NetBarMiniNetworkGuardianSupport", "NetworkExecution"],
@@ -41,7 +43,7 @@ let package = Package(
         ),
         .testTarget(
             name: "NetBarTests",
-            dependencies: ["NetBar", "NetBarMiniNetworkGuardianSupport", "NetworkExecution"],
+            dependencies: ["NetBar", "NetBarMiniNetworkGuardianSupport", "NetBarMiniPostVPN", "NetworkExecution"],
             path: "Tests/NetBarTests"
         )
     ]

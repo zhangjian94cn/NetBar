@@ -170,6 +170,24 @@ DNS 是端到端互联网证明的一部分，但不是固定雷雳管理链路�
 
 “应用诊断”分别显示系统 HTTPS、显式 Clash、代理不感知/TUN 和 ZCode 后台链路。ZCode 请求不包含 token、Cookie 或账号信息，匿名响应 2xx–4xx 即表示传输可达；ZCode 服务本身的故障不会触发 Mac mini/Wi-Fi 切换。
 
+### Mini 可选的 VPN 退出后恢复
+
+在已启用 v5 Helper 和 Guardian 2 的 Mini 上，可单独授权[退出后恢复模块](docs/2026-12-23-post-vpn-recovery-adr.md)。此版本适配当前 Mini 的 aTrust 事件格式及三条常驻 WireGuard 管理链路。安装前应确认所在网络允许共享。启用后只在本次运行已观测到健康共享、转发随后关闭、aTrust 有完整在线及退出记录、系统确认同一临时隧道已挂载和卸载、环境连续稳定至少 90 秒且仅缺转发时，尝试恢复一次全机 IPv4 转发。程序不会操作 VPN 或反复写入。原生共享关闭、服务停机、网络状态不明等情形继续沿用上方处理方式。新模块不随 MacBook 应用自动启用。
+
+在可信的 macOS 主机上构建。将编译出的程序与[安装脚本](scripts/install-netbar-mini-post-vpn.command)放到 Mini 的同一私有目录，核对摘要后以普通管理员账号运行脚本。安装需 Mini 的本机授权，卸载在该目录执行同一脚本并传入 `--remove`。卸载不会改变现有转发状态。
+
+```bash
+swift build -c release --product NetBarMiniPostVPN
+shasum -a 256 .build/release/NetBarMiniPostVPN scripts/install-netbar-mini-post-vpn.command
+```
+
+在 Mini 查看独立模块是否运行及最近判断。日志中的 `attempted` 仅表示内核开关回读开启，仍需复核 Guardian 和下游可用性。
+
+```bash
+launchctl print system/com.zjah.NetBarMiniPostVPN
+/usr/bin/log show --last 1h --style compact --predicate 'subsystem == "com.zjah.NetBarMiniPostVPN"'
+```
+
 ### Clash 诊断
 
 Clash 配置和模式由原生客户端管理。NetBar 分开核对已登记配置、实际生效的规则和节点、DNS 及 TUN，再按需验证访问结果。统一出口支持直接节点、登记的自动组和原配置中的手动分组。成员顺序、内部测速层级或规则变化会触发不一致提示。分组一致仅代表登记匹配，网络仍需单独验证。
